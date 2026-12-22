@@ -72,6 +72,8 @@ pub struct OneTableApp {
     remote_viewer: Option<RemoteViewer>,
     /// Peers currently sharing their desktop (peer_id -> last activity timestamp).
     peer_sharing: HashMap<String, std::time::Instant>,
+    /// Optional direct TCP video stream offers (peer_id -> (port, codec, capture)).
+    peer_stream_offers: HashMap<String, (u16, String, String)>,
 
     // Self-updater state
     updater: Option<UpdateHandle>,
@@ -110,6 +112,7 @@ impl OneTableApp {
             share_sender: None,
             remote_viewer: None,
             peer_sharing: HashMap::new(),
+            peer_stream_offers: HashMap::new(),
             updater: None,
             update_checking: false,
             update_downloading: false,
@@ -387,6 +390,7 @@ impl OneTableApp {
         self.stop_sharing();
         self.remote_viewer = None;
         self.peer_sharing.clear();
+        self.peer_stream_offers.clear();
         if let Some(p2p) = self.p2p.take() {
             let _ = p2p.cmd_tx.send(KernelCmd::Stop);
         }
@@ -437,11 +441,22 @@ impl OneTableApp {
                     .map(|p| p.identity.display_name.clone())
             })
             .unwrap_or_else(|| "对方".to_string());
+        let stream_offer = self.peer_stream_offers.get(&peer_id).and_then(|(port, codec, capture)| {
+            let ip = self
+                .active_room
+                .as_ref()
+                .and_then(|r| r.peer_status.get(&peer_id))
+                .and_then(|s| s.endpoint.as_deref())
+                .and_then(|ep| ep.parse::<std::net::SocketAddr>().ok())
+                .map(|sa| sa.ip())?;
+            Some((ip, *port, codec.clone(), capture.clone()))
+        });
         self.remote_viewer = Some(RemoteViewer::new(
             peer_id,
             peer_name,
             self.remote_cfg,
             ctx.clone(),
+            stream_offer,
         ));
     }
 
@@ -462,6 +477,7 @@ impl OneTableApp {
         let mut live_fps = viewer.live_fps;
         let mut live_kbps = viewer.live_kbps;
         let mut live_decode_ms = viewer.live_decode_ms;
+        let transport_label = viewer.transport_label.clone();
 
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("onetable_remote_viewer"),
@@ -554,7 +570,7 @@ impl OneTableApp {
 
                     ui.label(
                         egui::RichText::new(format!(
-                            "{live_fps} fps · {:.1} Mbps · {live_decode_ms}ms",
+                            "{transport_label} · {live_fps} fps · {:.1} Mbps · {live_decode_ms}ms",
                             live_kbps as f32 / 1000.0
                         ))
                         .size(11.5)
@@ -831,6 +847,7 @@ impl OneTableApp {
                 }
                 SignalEvent::PeerLeft(peer_id) => {
                     self.peer_sharing.remove(&peer_id);
+                    self.peer_stream_offers.remove(&peer_id);
                     if let Some(p2p) = &self.p2p {
                         let _ = p2p.cmd_tx.send(KernelCmd::RemovePeer(peer_id.clone()));
                     }
@@ -1048,6 +1065,7 @@ impl OneTableApp {
                                 }
                                 ControlMsg::StopShare => {
                                     self.peer_sharing.remove(&from_peer_id);
+                                    self.peer_stream_offers.remove(&from_peer_id);
                                     if self.remote_viewer.as_ref().map(|v| v.from_peer_id.as_str())
                                         == Some(from_peer_id.as_str())
                                     {
@@ -1055,6 +1073,16 @@ impl OneTableApp {
                                         self.status_is_error = false;
                                         self.status_text = "对方已停止共享".to_string();
                                     }
+                                }
+                                ControlMsg::StreamOffer {
+                                    port,
+                                    codec,
+                                    capture,
+                                } => {
+                                    self.peer_sharing
+                                        .insert(from_peer_id.clone(), std::time::Instant::now());
+                                    self.peer_stream_offers
+                                        .insert(from_peer_id.clone(), (port, codec, capture));
                                 }
                                 ControlMsg::FileOffer {
                                     id,
@@ -1080,18 +1108,20 @@ impl OneTableApp {
                                         })
                                         .unwrap_or_else(|| "对方".to_string());
                                     if let Some(ip) = endpoint_ip {
-                                        self.file_transfers.start_receive(
-                                            id,
-                                            peer_name.clone(),
-                                            ip,
-                                            port,
-                                            name.clone(),
-                                            size,
-                                            ctx.clone(),
+                                        self.file_transfers.pending_offers.push(
+                                            file_transfer::PendingOffer {
+                                                id,
+                                                from_peer_id: from_peer_id.clone(),
+                                                peer_name: peer_name.clone(),
+                                                peer_ip: ip,
+                                                port,
+                                                file_name: name.clone(),
+                                                total: size,
+                                            },
                                         );
                                         self.status_is_error = false;
                                         self.status_text = format!(
-                                            "正在接收 {peer_name} 的文件：{name} ({})",
+                                            "{peer_name} 发来文件：{name} ({})，请选择保存位置",
                                             file_transfer::format_size(size)
                                         );
                                     } else {
@@ -1996,6 +2026,93 @@ impl OneTableApp {
                         ui.add_space(4.0);
                     }
                 });
+
+                if !self.file_transfers.pending_offers.is_empty() {
+                    ui.add_space(10.0);
+                    Self::render_section_header(ui, "待接收文件");
+                    ui.add_space(4.0);
+                    let mut accept_offer: Option<file_transfer::PendingOffer> = None;
+                    let mut reject_offer: Option<(u64, String)> = None;
+                    for offer in &self.file_transfers.pending_offers {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(239, 246, 255))
+                            .corner_radius(egui::CornerRadius::same(3))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} 发来 {} ({})",
+                                            offer.peer_name,
+                                            offer.file_name,
+                                            file_transfer::format_size(offer.total)
+                                        ))
+                                        .size(11.5)
+                                        .strong(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("拒绝").clicked() {
+                                                reject_offer =
+                                                    Some((offer.id, offer.from_peer_id.clone()));
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("选择位置并接收")
+                                                            .color(egui::Color32::WHITE)
+                                                            .size(11.0),
+                                                    )
+                                                    .fill(egui::Color32::from_rgb(22, 163, 74))
+                                                    .corner_radius(egui::CornerRadius::same(3)),
+                                                )
+                                                .clicked()
+                                            {
+                                                accept_offer = Some(offer.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    if let Some(offer) = accept_offer {
+                        if let Some(save_path) = file_transfer::pick_save_dialog(&offer.file_name) {
+                            self.file_transfers
+                                .pending_offers
+                                .retain(|o| o.id != offer.id);
+                            self.file_transfers.start_receive(
+                                offer.id,
+                                offer.peer_name.clone(),
+                                offer.peer_ip,
+                                offer.port,
+                                offer.file_name.clone(),
+                                offer.total,
+                                save_path,
+                                ctx.clone(),
+                            );
+                            self.status_is_error = false;
+                            self.status_text = format!(
+                                "正在接收 {} ({})",
+                                offer.file_name,
+                                file_transfer::format_size(offer.total)
+                            );
+                        }
+                    }
+                    if let Some((oid, from_pid)) = reject_offer {
+                        self.file_transfers.pending_offers.retain(|o| o.id != oid);
+                        if let Some(p2p) = &self.p2p {
+                            remote_ui::send_control(
+                                &p2p.cmd_tx,
+                                &from_pid,
+                                &ControlMsg::FileReject { id: oid },
+                            );
+                        }
+                        self.status_is_error = false;
+                        self.status_text = "已拒绝接收文件".to_string();
+                    }
+                }
 
                 if !self.file_transfers.items.is_empty() {
                     ui.add_space(10.0);

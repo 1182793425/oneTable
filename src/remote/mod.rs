@@ -1,4 +1,6 @@
 pub mod capture;
+pub mod dxgi;
+pub mod hw_codec;
 pub mod input;
 
 use std::collections::HashMap;
@@ -100,6 +102,12 @@ pub enum ControlMsg {
     },
     FileReject {
         id: u64,
+    },
+    /// Announces a direct TCP low-latency video stream port (`codec`: "jpeg" | "hevc" | "av1" | "h264").
+    StreamOffer {
+        port: u16,
+        codec: String,
+        capture: String,
     },
 }
 

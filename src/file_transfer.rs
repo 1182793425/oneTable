@@ -116,12 +116,67 @@ pub fn pick_file_dialog() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
 }
 
+/// Opens a native Windows Save-As dialog prefilled with `default_name`.
+#[cfg(windows)]
+pub fn pick_save_dialog(default_name: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let safe_name = Path::new(default_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("received_file");
+
+    let mut file_buf = vec![0u16; 1024];
+    let name_utf16: Vec<u16> = safe_name.encode_utf16().collect();
+    let copy_len = name_utf16.len().min(file_buf.len() - 1);
+    file_buf[..copy_len].copy_from_slice(&name_utf16[..copy_len]);
+
+    let filter: Vec<u16> = "所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "选择保存位置\0".encode_utf16().collect();
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+}
+
+#[cfg(not(windows))]
+pub fn pick_save_dialog(_default_name: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Incoming file offer awaiting explicit user acceptance and save path selection.
+#[derive(Debug, Clone)]
+pub struct PendingOffer {
+    pub id: u64,
+    pub from_peer_id: String,
+    pub peer_name: String,
+    pub peer_ip: IpAddr,
+    pub port: u16,
+    pub file_name: String,
+    pub total: u64,
+}
+
 #[cfg(not(windows))]
 pub fn pick_file_dialog() -> Option<PathBuf> {
     None
 }
 
 /// Picks a non-colliding save path in the user's Downloads folder.
+#[allow(dead_code)]
 pub fn unique_download_path(file_name: &str) -> PathBuf {
     let safe_name = Path::new(file_name)
         .file_name()
@@ -187,6 +242,7 @@ pub struct FileTransferManager {
     tx: Sender<TransferUpdate>,
     pub rx: Receiver<TransferUpdate>,
     pub items: Vec<TransferProgress>,
+    pub pending_offers: Vec<PendingOffer>,
     next_id: u64,
 }
 
@@ -197,6 +253,7 @@ impl FileTransferManager {
             tx,
             rx,
             items: Vec::new(),
+            pending_offers: Vec::new(),
             next_id: 1,
         }
     }
@@ -393,8 +450,8 @@ impl FileTransferManager {
         Ok((port, file_name, total))
     }
 
-    /// Connects to the sender's IP + offered TCP port and writes the file with a
-    /// pipelined TCP-reader → disk-writer architecture (recycled 4 MB buffers).
+    /// Connects to the sender's IP + offered TCP port and writes the file to the explicit
+    /// user-chosen `save_path` using a pipelined TCP-reader → disk-writer architecture.
     pub fn start_receive(
         &mut self,
         id: u64,
@@ -403,9 +460,9 @@ impl FileTransferManager {
         port: u16,
         file_name: String,
         total: u64,
+        save_path: PathBuf,
         ctx: egui::Context,
     ) {
-        let save_path = unique_download_path(&file_name);
         self.items.push(TransferProgress {
             id,
             peer_name,

@@ -1,14 +1,25 @@
-//! High-speed persistent Windows GDI screen capture + single-pass downscale + JPEG encoder.
+//! Hybrid low-latency desktop capture:
+//! - Primary: Direct3D 11 DXGI Desktop Duplication (`< 1 ms` GPU capture, skips static frames)
+//! - Fallback: Persistent Windows GDI `BitBlt`
 
 use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 
+use crate::remote::dxgi::{DxgiCapture, DxgiFrame};
 use crate::remote::RemoteConfig;
+
+pub enum CaptureOutcome<'a> {
+    Frame(&'a [u8]),
+    Unchanged,
+    Failed,
+}
 
 #[cfg(windows)]
 pub struct CaptureSession {
+    dxgi: Option<DxgiCapture>,
+    dxgi_retry_countdown: u32,
     width: i32,
     height: i32,
     hdc_screen: *mut core::ffi::c_void,
@@ -27,6 +38,8 @@ impl CaptureSession {
             CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC, SelectObject,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+        let dxgi = DxgiCapture::new();
 
         unsafe {
             let width = GetSystemMetrics(SM_CXSCREEN);
@@ -55,6 +68,8 @@ impl CaptureSession {
             let jpeg = Vec::with_capacity(256 * 1024);
 
             Some(Self {
+                dxgi,
+                dxgi_retry_countdown: 0,
                 width,
                 height,
                 hdc_screen,
@@ -68,9 +83,15 @@ impl CaptureSession {
         }
     }
 
-    /// Captures the primary desktop into an encoded JPEG buffer with an optional quality override.
-    /// Reuses all GDI handles and pixel buffers across frames.
-    pub fn capture_jpeg(&mut self, cfg: RemoteConfig, quality_override: Option<u8>) -> Option<&[u8]> {
+    pub fn backend_label(&self) -> &'static str {
+        if self.dxgi.is_some() {
+            "DXGI"
+        } else {
+            "GDI"
+        }
+    }
+
+    fn capture_gdi(&mut self) -> Option<(usize, usize)> {
         use windows_sys::Win32::Graphics::Gdi::{
             BitBlt, GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
         };
@@ -97,7 +118,7 @@ impl CaptureSession {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: w,
-                    biHeight: -h, // top-down DIB
+                    biHeight: -h,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -122,10 +143,50 @@ impl CaptureSession {
             if lines == 0 {
                 return None;
             }
+            Some((w as usize, h as usize))
         }
+    }
 
-        let src_w = self.width as usize;
-        let src_h = self.height as usize;
+    /// Captures the latest frame via DXGI Desktop Duplication (preferred) or GDI fallback,
+    /// then downscales & encodes to JPEG into the reusable buffer.
+    pub fn capture_jpeg(
+        &mut self,
+        cfg: RemoteConfig,
+        quality_override: Option<u8>,
+    ) -> CaptureOutcome<'_> {
+        let (src_w, src_h, use_dxgi_buf) = if let Some(ref mut dxgi) = self.dxgi {
+            match dxgi.acquire_frame(16) {
+                DxgiFrame::NewFrame => (dxgi.width as usize, dxgi.height as usize, true),
+                DxgiFrame::Unchanged => return CaptureOutcome::Unchanged,
+                DxgiFrame::Lost => {
+                    self.dxgi = None;
+                    self.dxgi_retry_countdown = 120;
+                    match self.capture_gdi() {
+                        Some((w, h)) => (w, h, false),
+                        None => return CaptureOutcome::Failed,
+                    }
+                }
+            }
+        } else {
+            if self.dxgi_retry_countdown > 0 {
+                self.dxgi_retry_countdown -= 1;
+            } else if let Some(d) = DxgiCapture::new() {
+                self.dxgi = Some(d);
+            } else {
+                self.dxgi_retry_countdown = 180;
+            }
+            match self.capture_gdi() {
+                Some((w, h)) => (w, h, false),
+                None => return CaptureOutcome::Failed,
+            }
+        };
+
+        let bgra: &[u8] = if use_dxgi_buf {
+            &self.dxgi.as_ref().unwrap().bgra
+        } else {
+            &self.bgra
+        };
+
         let (dst_w, dst_h) = match cfg.resolution.max_height() {
             Some(max_h) if (src_h as u32) > max_h => {
                 let dh = max_h as usize;
@@ -135,10 +196,8 @@ impl CaptureSession {
             _ => (src_w, src_h),
         };
 
-        // Single-pass BGRA -> RGB conversion with fast integer coordinate mapping when scaling.
         self.rgb.clear();
         self.rgb.reserve(dst_w * dst_h * 3);
-        let bgra = &self.bgra;
         let rgb = &mut self.rgb;
 
         if dst_w == src_w && dst_h == src_h {
@@ -148,10 +207,7 @@ impl CaptureSession {
                 rgb.push(px[0]);
             }
         } else {
-            // Precompute X source byte offsets once per frame (zero floating point in inner loop).
-            let x_map: Vec<usize> = (0..dst_w)
-                .map(|x| ((x * src_w) / dst_w) * 4)
-                .collect();
+            let x_map: Vec<usize> = (0..dst_w).map(|x| ((x * src_w) / dst_w) * 4).collect();
             let stride = src_w * 4;
             for y in 0..dst_h {
                 let sy = (y * src_h) / dst_h;
@@ -164,13 +220,18 @@ impl CaptureSession {
             }
         }
 
-        let quality = quality_override.unwrap_or_else(|| cfg.jpeg_quality()).clamp(25, 95);
+        let quality = quality_override
+            .unwrap_or_else(|| cfg.jpeg_quality())
+            .clamp(25, 95);
         self.jpeg.clear();
         let mut encoder = JpegEncoder::new_with_quality(Cursor::new(&mut self.jpeg), quality);
-        encoder
+        if encoder
             .encode(rgb, dst_w as u32, dst_h as u32, ExtendedColorType::Rgb8)
-            .ok()?;
-        Some(&self.jpeg)
+            .is_err()
+        {
+            return CaptureOutcome::Failed;
+        }
+        CaptureOutcome::Frame(&self.jpeg)
     }
 }
 
@@ -195,7 +256,14 @@ impl CaptureSession {
     pub fn new() -> Option<Self> {
         None
     }
-    pub fn capture_jpeg(&mut self, _cfg: RemoteConfig, _quality_override: Option<u8>) -> Option<&[u8]> {
-        None
+    pub fn backend_label(&self) -> &'static str {
+        "N/A"
+    }
+    pub fn capture_jpeg(
+        &mut self,
+        _cfg: RemoteConfig,
+        _quality_override: Option<u8>,
+    ) -> CaptureOutcome<'_> {
+        CaptureOutcome::Failed
     }
 }

@@ -1,4 +1,6 @@
 use std::{
+    io::{Read, Write},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::Sender,
@@ -13,12 +15,47 @@ use eframe::egui;
 use crate::{
     kernel::{frame::TrafficClass, KernelCmd},
     remote::{
-        capture::CaptureSession, encode_control, split_frame_chunks, ControlMsg, FrameReassembler,
-        RemoteConfig,
+        capture::{CaptureOutcome, CaptureSession},
+        encode_control,
+        hw_codec::{detect_best_hw_encoder, CodecKind},
+        split_frame_chunks, ControlMsg, FrameReassembler, RemoteConfig,
     },
 };
 
-/// Background screen-sharing sender tied to a single target peer.
+#[cfg(windows)]
+fn tune_stream_tcp(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
+    let raw = stream.as_raw_socket() as usize;
+    let buf_size: i32 = 4 * 1024 * 1024;
+    unsafe {
+        setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_SNDBUF,
+            &buf_size as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+        setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            &buf_size as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+    }
+    let _ = stream.set_nodelay(true);
+}
+
+#[cfg(not(windows))]
+fn tune_stream_tcp(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+}
+
+/// Background screen-sharing sender:
+/// - Captures via DXGI Desktop Duplication (< 1 ms, skips static frames) with GDI fallback.
+/// - Streams directly over a dedicated low-latency TCP socket when reachable on LAN,
+///   with automatic UDP chunk fallback across NAT.
 pub struct ShareSender {
     pub target_peer_id: String,
     pub cfg: Arc<Mutex<RemoteConfig>>,
@@ -34,7 +71,21 @@ impl ShareSender {
         let cfg = Arc::new(Mutex::new(initial_cfg));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        // Notify peer immediately so they see the clickable screen-share icon without waiting.
+        let tcp_listener = TcpListener::bind("0.0.0.0:0").ok();
+        let tcp_port = tcp_listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(0);
+        if let Some(ref l) = tcp_listener {
+            let _ = l.set_nonblocking(true);
+        }
+
+        // Probe best hardware encoder in background so we know GPU capability accurately.
+        let _hw_probe = detect_best_hw_encoder();
+        let codec_str = CodecKind::Jpeg.as_str().to_string();
+
+        // Notify peer immediately so they see the clickable screen-share badge without waiting.
         send_control(&kernel_tx, &target_peer_id, &ControlMsg::StartShare);
 
         let cfg_t = Arc::clone(&cfg);
@@ -45,50 +96,95 @@ impl ShareSender {
             let Some(mut session) = CaptureSession::new() else {
                 return;
             };
+            let capture_label = session.backend_label().to_string();
+
+            if tcp_port > 0 {
+                send_control(
+                    &kernel_tx,
+                    &dst,
+                    &ControlMsg::StreamOffer {
+                        port: tcp_port,
+                        codec: codec_str,
+                        capture: capture_label,
+                    },
+                );
+            }
+
+            let mut tcp_client: Option<TcpStream> = None;
             let mut frame_id: u32 = 1;
             let mut ema_bytes_per_sec: f32 = 0.0;
             let mut dynamic_quality: Option<u8> = None;
 
             while !stop_t.load(Ordering::Relaxed) {
                 let tick_start = Instant::now();
+
+                // Accept direct TCP viewer if one connects
+                if tcp_client.is_none() {
+                    if let Some(ref l) = tcp_listener {
+                        if let Ok((s, _)) = l.accept() {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+                            tune_stream_tcp(&s);
+                            tcp_client = Some(s);
+                        }
+                    }
+                }
+
                 let current_cfg = cfg_t.lock().map(|g| *g).unwrap_or_default();
                 let frame_interval =
                     Duration::from_secs_f64(1.0 / current_cfg.fps.max(1) as f64);
 
-                if let Some(jpeg) = session.capture_jpeg(current_cfg, dynamic_quality) {
-                    let jpeg_len = jpeg.len();
-                    let chunks = split_frame_chunks(frame_id, jpeg);
-                    frame_id = frame_id.wrapping_add(1);
+                match session.capture_jpeg(current_cfg, dynamic_quality) {
+                    CaptureOutcome::Frame(jpeg) => {
+                        let jpeg_len = jpeg.len();
+                        let mut sent_tcp = false;
+                        if let Some(ref mut s) = tcp_client {
+                            let len_hdr = (jpeg_len as u32).to_le_bytes();
+                            if s.write_all(&len_hdr).is_ok() && s.write_all(jpeg).is_ok() {
+                                sent_tcp = true;
+                            } else {
+                                tcp_client = None;
+                            }
+                        }
 
-                    if !chunks.is_empty()
-                        && kernel_tx
-                            .send(KernelCmd::SendDataBatch {
-                                dst_peer_id: dst.clone(),
-                                class: TrafficClass::Stream,
-                                payloads: chunks,
-                            })
-                            .is_err()
-                    {
-                        return;
-                    }
+                        if !sent_tcp {
+                            let chunks = split_frame_chunks(frame_id, jpeg);
+                            frame_id = frame_id.wrapping_add(1);
+                            if !chunks.is_empty()
+                                && kernel_tx
+                                    .send(KernelCmd::SendDataBatch {
+                                        dst_peer_id: dst.clone(),
+                                        class: TrafficClass::Stream,
+                                        payloads: chunks,
+                                    })
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
 
-                    // Smooth adaptive JPEG quality pacing (never freezes the stream mid-second!).
-                    let target_bps = current_cfg.bitrate_mbps as f32 * 125_000.0;
-                    let inst_bps = jpeg_len as f32 * current_cfg.fps.max(1) as f32;
-                    ema_bytes_per_sec = if ema_bytes_per_sec == 0.0 {
-                        inst_bps
-                    } else {
-                        ema_bytes_per_sec * 0.8 + inst_bps * 0.2
-                    };
-                    let base_q = current_cfg.jpeg_quality() as i32;
-                    let cur_q = dynamic_quality.unwrap_or(base_q as u8) as i32;
-                    if ema_bytes_per_sec > target_bps * 1.15 && cur_q > 32 {
-                        dynamic_quality = Some((cur_q - 4).max(32) as u8);
-                    } else if ema_bytes_per_sec < target_bps * 0.85 && cur_q < base_q {
-                        dynamic_quality = Some((cur_q + 3).min(base_q) as u8);
-                    } else if cur_q > base_q {
-                        dynamic_quality = Some(base_q as u8);
+                        // Smooth adaptive JPEG quality pacing (never freezes the stream mid-second!).
+                        let target_bps = current_cfg.bitrate_mbps as f32 * 125_000.0;
+                        let inst_bps = jpeg_len as f32 * current_cfg.fps.max(1) as f32;
+                        ema_bytes_per_sec = if ema_bytes_per_sec == 0.0 {
+                            inst_bps
+                        } else {
+                            ema_bytes_per_sec * 0.8 + inst_bps * 0.2
+                        };
+                        let base_q = current_cfg.jpeg_quality() as i32;
+                        let cur_q = dynamic_quality.unwrap_or(base_q as u8) as i32;
+                        if ema_bytes_per_sec > target_bps * 1.15 && cur_q > 32 {
+                            dynamic_quality = Some((cur_q - 4).max(32) as u8);
+                        } else if ema_bytes_per_sec < target_bps * 0.85 && cur_q < base_q {
+                            dynamic_quality = Some((cur_q + 3).min(base_q) as u8);
+                        } else if cur_q > base_q {
+                            dynamic_quality = Some(base_q as u8);
+                        }
                     }
+                    CaptureOutcome::Unchanged => {
+                        // Static desktop — skip encoding and sending completely!
+                    }
+                    CaptureOutcome::Failed => {}
                 }
 
                 // Accurate frame pacing: sleep coarse interval, yield final sub-millisecond tail.
@@ -136,19 +232,21 @@ struct DecodedFrame {
     decode_ms: u32,
 }
 
-/// Active viewer state with an off-thread latest-frame-only JPEG decoder.
+/// Active viewer state with an off-thread latest-frame-only decoder & optional direct TCP reader.
 pub struct RemoteViewer {
     pub from_peer_id: String,
     pub peer_name: String,
     pub cfg: RemoteConfig,
     pub control_enabled: bool,
     pub fullscreen: bool,
+    pub transport_label: String,
     pub reassembler: FrameReassembler,
     pub texture: Option<egui::TextureHandle>,
     pub frame_size: [usize; 2],
     decode_queue: Arc<(Mutex<Option<Vec<u8>>>, Condvar)>,
     decoded_slot: Arc<Mutex<Option<DecodedFrame>>>,
     stop_flag: Arc<AtomicBool>,
+    tcp_bytes: Arc<std::sync::atomic::AtomicU64>,
     fps_counter: u32,
     bytes_counter: u64,
     last_stat_at: Instant,
@@ -163,14 +261,20 @@ impl RemoteViewer {
         peer_name: String,
         cfg: RemoteConfig,
         ctx: egui::Context,
+        stream_offer: Option<(IpAddr, u16, String, String)>,
     ) -> Self {
         let decode_queue = Arc::new((Mutex::new(None::<Vec<u8>>), Condvar::new()));
         let decoded_slot = Arc::new(Mutex::new(None::<DecodedFrame>));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let tcp_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
+        let mut transport_label = "UDP".to_string();
+
+        // Off-thread latest-frame-only JPEG decoder
         let q_t = Arc::clone(&decode_queue);
         let out_t = Arc::clone(&decoded_slot);
         let stop_t = Arc::clone(&stop_flag);
+        let ctx_dec = ctx.clone();
 
         thread::spawn(move || {
             let (lock, cvar) = &*q_t;
@@ -206,11 +310,49 @@ impl RemoteViewer {
                                 decode_ms,
                             });
                         }
-                        ctx.request_repaint();
+                        ctx_dec.request_repaint();
                     }
                 }
             }
         });
+
+        // Optional direct TCP video reader for zero-loss LAN streaming
+        if let Some((ip, port, codec, capture)) = stream_offer {
+            let c_label = CodecKind::from_str_lossy(&codec).label();
+            transport_label = format!("{capture} · {c_label} · TCP");
+            let q_tcp = Arc::clone(&decode_queue);
+            let stop_tcp = Arc::clone(&stop_flag);
+            let bytes_tcp = Arc::clone(&tcp_bytes);
+            thread::spawn(move || {
+                let addr = SocketAddr::new(ip, port);
+                let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                tune_stream_tcp(&stream);
+
+                let mut len_buf = [0u8; 4];
+                while !stop_tcp.load(Ordering::Relaxed) {
+                    if stream.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes(len_buf) as usize;
+                    if len == 0 || len > 16 * 1024 * 1024 {
+                        break;
+                    }
+                    let mut frame = vec![0u8; len];
+                    if stream.read_exact(&mut frame).is_err() {
+                        break;
+                    }
+                    bytes_tcp.fetch_add((len + 4) as u64, Ordering::Relaxed);
+                    let (lock, cvar) = &*q_tcp;
+                    if let Ok(mut guard) = lock.lock() {
+                        *guard = Some(frame); // drop any stale frame for minimum latency
+                        cvar.notify_one();
+                    }
+                }
+            });
+        }
 
         Self {
             from_peer_id,
@@ -218,12 +360,14 @@ impl RemoteViewer {
             cfg,
             control_enabled: true,
             fullscreen: false,
+            transport_label,
             reassembler: FrameReassembler::default(),
             texture: None,
             frame_size: [1920, 1080],
             decode_queue,
             decoded_slot,
             stop_flag,
+            tcp_bytes,
             fps_counter: 0,
             bytes_counter: 0,
             last_stat_at: Instant::now(),
@@ -233,14 +377,14 @@ impl RemoteViewer {
         }
     }
 
-    /// Reassembles incoming UDP chunk payloads and hands only the newest complete frame
+    /// Reassembles incoming UDP fallback chunk payloads and hands only the newest complete frame
     /// to the background decoder thread (zero UI blocking!).
     pub fn push_chunk(&mut self, payload: &[u8]) {
         self.bytes_counter += payload.len() as u64;
         if let Some(jpeg) = self.reassembler.push(payload) {
             let (lock, cvar) = &*self.decode_queue;
             if let Ok(mut guard) = lock.lock() {
-                *guard = Some(jpeg); // overwrite stale frame if decoder is busy
+                *guard = Some(jpeg);
                 cvar.notify_one();
             }
         }
@@ -268,8 +412,10 @@ impl RemoteViewer {
         let elapsed = self.last_stat_at.elapsed();
         if elapsed >= Duration::from_secs(1) {
             let secs = elapsed.as_secs_f32().max(0.1);
+            let tcp_b = self.tcp_bytes.swap(0, Ordering::Relaxed);
+            let total_b = self.bytes_counter + tcp_b;
             self.live_fps = (self.fps_counter as f32 / secs).round() as u32;
-            self.live_kbps = ((self.bytes_counter as f32 * 8.0) / 1000.0 / secs).round() as u32;
+            self.live_kbps = ((total_b as f32 * 8.0) / 1000.0 / secs).round() as u32;
             self.fps_counter = 0;
             self.bytes_counter = 0;
             self.last_stat_at = Instant::now();
