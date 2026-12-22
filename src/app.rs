@@ -34,9 +34,12 @@ pub struct OneTableApp {
     username: String,
     password: String,
     display_name: String,
+    guest_name: String,
 
     busy: bool,
     settings_open: bool,
+    guest_dialog_open: bool,
+    guest_error: Option<String>,
     status_text: String,
     status_is_error: bool,
 
@@ -60,8 +63,11 @@ impl OneTableApp {
             tab: AuthTab::Login,
             password: String::new(),
             display_name: String::new(),
+            guest_name: String::new(),
             busy: false,
             settings_open: false,
+            guest_dialog_open: false,
+            guest_error: None,
             status_text: "就绪".to_string(),
             status_is_error: false,
             tx,
@@ -161,14 +167,62 @@ impl OneTableApp {
     }
 
     fn enter_guest(&mut self, ctx: &egui::Context) {
-        let nick = self.username.trim();
-        let name = if nick.is_empty() { "游客" } else { nick };
-        self.session = Session::Guest {
-            nickname: name.to_string(),
-        };
+        let nick = self.guest_name.trim().to_string();
+        if nick.is_empty() {
+            self.guest_error = Some("请输入昵称".to_string());
+            return;
+        }
+        self.guest_error = None;
+        self.guest_dialog_open = false;
+        self.session = Session::Guest { nickname: nick };
         self.status_is_error = false;
         self.status_text = "游客模式".to_string();
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 500.0)));
+    }
+
+    fn render_guest_dialog(&mut self, ctx: &egui::Context) {
+        if !self.guest_dialog_open {
+            return;
+        }
+        let mut open = self.guest_dialog_open;
+        let mut confirm = false;
+        let mut cancel = false;
+
+        egui::Window::new("游客进入")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(260.0, 100.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("请输入昵称").size(12.0).color(egui::Color32::GRAY));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.guest_name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("例如：小明"),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    confirm = true;
+                }
+                if let Some(err) = &self.guest_error {
+                    ui.colored_label(egui::Color32::from_rgb(200, 30, 30), err);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("进入").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                        self.guest_error = None;
+                    }
+                });
+            });
+
+        self.guest_dialog_open = open && !cancel;
+        if confirm {
+            self.enter_guest(ctx);
+        }
     }
 
     fn do_logout(&mut self, ctx: &egui::Context) {
@@ -365,7 +419,8 @@ impl OneTableApp {
                         )
                         .clicked()
                     {
-                        self.enter_guest(ctx);
+                        self.guest_error = None;
+                        self.guest_dialog_open = true;
                     }
                 });
             });
@@ -459,6 +514,7 @@ impl eframe::App for OneTableApp {
             _ => self.render_signed_in(ctx),
         }
         self.render_settings_dialog(ctx);
+        self.render_guest_dialog(ctx);
     }
 }
 
