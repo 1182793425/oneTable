@@ -6,6 +6,8 @@ use crate::{
     config::LocalConfig,
     direct::{self, DirectInvite},
     kernel::{self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind, TransferSnapshot},
+    remote::{self, ControlMsg, RemoteConfig, ResolutionPreset, PKT_CONTROL_JSON, PKT_FRAME_CHUNK},
+    remote_ui::{self, RemoteViewer, ShareSender},
     signal::{self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
 };
 
@@ -61,6 +63,12 @@ pub struct OneTableApp {
     active_room: Option<ActiveRoom>,
     connecting: bool,
 
+    // Remote screen share & control
+    remote_cfg: RemoteConfig,
+    allow_remote_control: bool,
+    share_sender: Option<ShareSender>,
+    remote_viewer: Option<RemoteViewer>,
+
     status_text: String,
     status_is_error: bool,
 }
@@ -84,6 +92,10 @@ impl OneTableApp {
             p2p: None,
             active_room: None,
             connecting: false,
+            remote_cfg: RemoteConfig::default(),
+            allow_remote_control: false,
+            share_sender: None,
+            remote_viewer: None,
             status_text: "就绪".to_string(),
             status_is_error: false,
         }
@@ -308,6 +320,8 @@ impl OneTableApp {
     }
 
     fn leave_room(&mut self, ctx: &egui::Context) {
+        self.stop_sharing();
+        self.remote_viewer = None;
         if let Some(p2p) = self.p2p.take() {
             let _ = p2p.cmd_tx.send(KernelCmd::Stop);
         }
@@ -320,6 +334,239 @@ impl OneTableApp {
         self.status_is_error = false;
         self.status_text = "已离开房间".to_string();
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(360.0, 270.0)));
+    }
+
+    fn stop_sharing(&mut self) {
+        if let Some(sender) = self.share_sender.take() {
+            if let Some(p2p) = &self.p2p {
+                remote_ui::send_control(&p2p.cmd_tx, &sender.target_peer_id, &ControlMsg::StopShare);
+            }
+            sender.stop();
+        }
+    }
+
+    fn start_sharing_to(&mut self, target_peer_id: String) {
+        self.stop_sharing();
+        let Some(p2p) = &self.p2p else {
+            return;
+        };
+        let sender = ShareSender::start(target_peer_id, self.remote_cfg, p2p.cmd_tx.clone());
+        self.share_sender = Some(sender);
+        self.status_is_error = false;
+        self.status_text = format!(
+            "共享中 · {} {}fps {}Mbps",
+            self.remote_cfg.resolution.label(),
+            self.remote_cfg.fps,
+            self.remote_cfg.bitrate_mbps
+        );
+    }
+
+    fn render_remote_viewer(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = self.remote_viewer.as_mut() else {
+            return;
+        };
+        let title = format!("远程画面 · {}", viewer.peer_name);
+        let peer_id = viewer.from_peer_id.clone();
+        let mut close_viewer = false;
+        let mut cfg_changed = false;
+        let mut pending_inputs: Vec<ControlMsg> = Vec::new();
+        let mut cfg_copy = viewer.cfg;
+        let mut ctrl_enabled = viewer.control_enabled;
+        let live_fps = viewer.live_fps;
+        let live_kbps = viewer.live_kbps;
+        let tex_id = viewer.texture.as_ref().map(|t| (t.id(), t.size()));
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("onetable_remote_viewer"),
+            egui::ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size([960.0, 580.0])
+                .with_min_inner_size([480.0, 320.0]),
+            |vctx, _class| {
+                if vctx.input(|i| i.viewport().close_requested()) {
+                    close_viewer = true;
+                }
+
+                egui::TopBottomPanel::top("rv_bar")
+                    .exact_height(34.0)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(245, 245, 245))
+                            .inner_margin(egui::Margin::symmetric(10, 4)),
+                    )
+                    .show(vctx, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            egui::ComboBox::from_id_salt("rv_res")
+                                .width(66.0)
+                                .selected_text(cfg_copy.resolution.label())
+                                .show_ui(ui, |ui| {
+                                    for r in ResolutionPreset::ALL {
+                                        if ui
+                                            .selectable_value(&mut cfg_copy.resolution, r, r.label())
+                                            .changed()
+                                        {
+                                            cfg_changed = true;
+                                        }
+                                    }
+                                });
+
+                            egui::ComboBox::from_id_salt("rv_fps")
+                                .width(66.0)
+                                .selected_text(format!("{} fps", cfg_copy.fps))
+                                .show_ui(ui, |ui| {
+                                    for f in RemoteConfig::FPS_OPTIONS {
+                                        if ui
+                                            .selectable_value(
+                                                &mut cfg_copy.fps,
+                                                f,
+                                                format!("{f} fps"),
+                                            )
+                                            .changed()
+                                        {
+                                            cfg_changed = true;
+                                        }
+                                    }
+                                });
+
+                            egui::ComboBox::from_id_salt("rv_br")
+                                .width(72.0)
+                                .selected_text(format!("{} Mbps", cfg_copy.bitrate_mbps))
+                                .show_ui(ui, |ui| {
+                                    for b in RemoteConfig::BITRATE_OPTIONS {
+                                        if ui
+                                            .selectable_value(
+                                                &mut cfg_copy.bitrate_mbps,
+                                                b,
+                                                format!("{b} Mbps"),
+                                            )
+                                            .changed()
+                                        {
+                                            cfg_changed = true;
+                                        }
+                                    }
+                                });
+
+                            ui.checkbox(&mut ctrl_enabled, "控制");
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("断开").clicked() {
+                                    close_viewer = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{live_fps} fps · {:.1} Mbps",
+                                        live_kbps as f32 / 1000.0
+                                    ))
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(82, 82, 91)),
+                                );
+                            });
+                        });
+                    });
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(20, 20, 22)))
+                    .show(vctx, |ui| {
+                        let Some((tid, tsize)) = tex_id else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    egui::RichText::new("等待画面传输…")
+                                        .color(egui::Color32::from_rgb(180, 180, 190)),
+                                );
+                            });
+                            return;
+                        };
+
+                        let avail = ui.available_size();
+                        let aspect = tsize[0].max(1) as f32 / tsize[1].max(1) as f32;
+                        let draw_size = if avail.x / avail.y > aspect {
+                            egui::vec2(avail.y * aspect, avail.y)
+                        } else {
+                            egui::vec2(avail.x, avail.x / aspect)
+                        };
+
+                        let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+                        let img_rect = egui::Rect::from_center_size(rect.center(), draw_size);
+                        ui.painter().image(
+                            tid,
+                            img_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+
+                        if ctrl_enabled {
+                            if let Some(pos) = vctx.input(|i| i.pointer.hover_pos()) {
+                                if img_rect.contains(pos) {
+                                    let nx = ((pos.x - img_rect.left()) / img_rect.width())
+                                        .clamp(0.0, 1.0);
+                                    let ny = ((pos.y - img_rect.top()) / img_rect.height())
+                                        .clamp(0.0, 1.0);
+                                    if vctx.input(|i| i.pointer.delta().length_sq() > 0.25) {
+                                        pending_inputs.push(ControlMsg::MouseMove { nx, ny });
+                                    }
+                                    if resp.hovered() {
+                                        let events = vctx.input(|i| i.events.clone());
+                                        for ev in events {
+                                            match ev {
+                                                egui::Event::PointerButton {
+                                                    button, pressed, ..
+                                                } => {
+                                                    let btn = match button {
+                                                        egui::PointerButton::Primary => 0,
+                                                        egui::PointerButton::Secondary => 1,
+                                                        egui::PointerButton::Middle => 2,
+                                                        _ => continue,
+                                                    };
+                                                    pending_inputs.push(ControlMsg::MouseButton {
+                                                        button: btn,
+                                                        down: pressed,
+                                                    });
+                                                }
+                                                egui::Event::MouseWheel { delta, .. } => {
+                                                    if delta.y.abs() > 0.0 {
+                                                        pending_inputs.push(
+                                                            ControlMsg::MouseWheel {
+                                                                delta_y: delta.y,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                                egui::Event::Key { key, pressed, .. } => {
+                                                    if let Some(vk) =
+                                                        remote_ui::egui_key_to_vk(key)
+                                                    {
+                                                        pending_inputs.push(ControlMsg::Key {
+                                                            vk,
+                                                            down: pressed,
+                                                        });
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+            },
+        );
+
+        viewer.cfg = cfg_copy;
+        viewer.control_enabled = ctrl_enabled;
+        if let Some(p2p) = &self.p2p {
+            if cfg_changed {
+                remote_ui::send_control(&p2p.cmd_tx, &peer_id, &ControlMsg::SetConfig(cfg_copy));
+            }
+            for msg in pending_inputs {
+                remote_ui::send_control(&p2p.cmd_tx, &peer_id, &msg);
+            }
+        }
+        if close_viewer {
+            self.remote_viewer = None;
+        }
     }
 
     fn poll_signal(&mut self, ctx: &egui::Context) {
@@ -563,7 +810,68 @@ impl OneTableApp {
                     self.status_is_error = false;
                     self.status_text = "检测到通道中断，正在刷新地址重连…".to_string();
                 }
-                KernelEvent::DataReceived { .. } => {}
+                KernelEvent::DataReceived {
+                    from_peer_id,
+                    payload,
+                    ..
+                } => {
+                    if payload.first().copied() == Some(PKT_FRAME_CHUNK) {
+                        if self.remote_viewer.as_ref().map(|v| v.from_peer_id.as_str())
+                            != Some(from_peer_id.as_str())
+                        {
+                            let peer_name = self
+                                .active_room
+                                .as_ref()
+                                .and_then(|r| {
+                                    r.peers
+                                        .iter()
+                                        .find(|p| p.identity.peer_id == from_peer_id)
+                                        .map(|p| p.identity.display_name.clone())
+                                })
+                                .unwrap_or_else(|| "对方".to_string());
+                            self.remote_viewer = Some(RemoteViewer::new(
+                                from_peer_id.clone(),
+                                peer_name,
+                                self.remote_cfg,
+                            ));
+                        }
+                        if let Some(viewer) = &mut self.remote_viewer {
+                            viewer.push_chunk(ctx, &payload);
+                        }
+                    } else if payload.first().copied() == Some(PKT_CONTROL_JSON) {
+                        if let Some(msg) = remote::decode_control(&payload) {
+                            match msg {
+                                ControlMsg::SetConfig(next_cfg) => {
+                                    self.remote_cfg = next_cfg;
+                                    if let Some(sender) = &self.share_sender {
+                                        sender.update_config(next_cfg);
+                                    }
+                                    self.status_is_error = false;
+                                    self.status_text = format!(
+                                        "远端已调整：{} {}fps {}Mbps",
+                                        next_cfg.resolution.label(),
+                                        next_cfg.fps,
+                                        next_cfg.bitrate_mbps
+                                    );
+                                }
+                                ControlMsg::StopShare => {
+                                    if self.remote_viewer.as_ref().map(|v| v.from_peer_id.as_str())
+                                        == Some(from_peer_id.as_str())
+                                    {
+                                        self.remote_viewer = None;
+                                        self.status_is_error = false;
+                                        self.status_text = "对方已停止共享".to_string();
+                                    }
+                                }
+                                other => {
+                                    if self.allow_remote_control && self.share_sender.is_some() {
+                                        remote::input::apply_input(&other);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -914,6 +1222,7 @@ impl OneTableApp {
         let mut copy_direct_clicked = false;
         let mut add_direct_clicked = false;
         let mut set_relay_cmd: Option<Option<String>> = None;
+        let mut share_to_peer: Option<String> = None;
 
         // Top bar
         egui::TopBottomPanel::top("room_top_bar")
@@ -1027,7 +1336,10 @@ impl OneTableApp {
         }
 
 
-        // Feature strip: entering a room ONLY keeps P2P heartbeat alive; all features default OFF.
+        // Feature strip: entering a room ONLY keeps P2P heartbeat alive; features toggle on demand.
+        let mut toggle_share_click = false;
+        let is_sharing = self.share_sender.is_some();
+        let has_peer = room.peers.len() > 0;
         egui::TopBottomPanel::bottom("room_features_bar")
             .exact_height(34.0).show_separator_line(false)
             .frame(
@@ -1039,9 +1351,35 @@ impl OneTableApp {
                 ui.horizontal_centered(|ui| {
                     let _ = ui.add_enabled(false, egui::Button::new("虚拟局域网 · 关").small());
                     let _ = ui.add_enabled(false, egui::Button::new("语音 · 关").small());
-                    let _ = ui.add_enabled(false, egui::Button::new("共享屏幕 · 关").small());
+                    let share_btn = if is_sharing {
+                        egui::Button::new(
+                            egui::RichText::new("停止共享")
+                                .color(egui::Color32::from_rgb(220, 38, 38)),
+                        )
+                        .small()
+                    } else {
+                        egui::Button::new("共享屏幕").small()
+                    };
+                    if ui.add_enabled(has_peer || is_sharing, share_btn).clicked() {
+                        toggle_share_click = true;
+                    }
+                    ui.checkbox(&mut self.allow_remote_control, "允许控制");
                 });
             });
+
+        if toggle_share_click {
+            if is_sharing {
+                self.stop_sharing();
+                self.status_is_error = false;
+                self.status_text = "已停止共享屏幕".to_string();
+            } else if let Some(target_id) = self
+                .active_room
+                .as_ref()
+                .and_then(|r| r.peers.first().map(|p| p.identity.peer_id.clone()))
+            {
+                self.start_sharing_to(target_id);
+            }
+        }
         self.render_status_bar(ctx);
 
         // Dense Radmin-style member list
@@ -1220,16 +1558,22 @@ impl OneTableApp {
                             })
                             .response
                             .interact(egui::Sense::click());
-                        if !is_direct && is_host {
+                        if !*is_me {
                             row_resp.context_menu(|ui| {
-                                if is_relay && relay_manual {
-                                    if ui.button("取消手动中继").clicked() {
-                                        set_relay_cmd = Some(None);
+                                if ui.button("共享屏幕给他").clicked() {
+                                    share_to_peer = Some(pid.clone());
+                                    ui.close_menu();
+                                }
+                                if !is_direct && is_host {
+                                    if is_relay && relay_manual {
+                                        if ui.button("取消手动中继").clicked() {
+                                            set_relay_cmd = Some(None);
+                                            ui.close_menu();
+                                        }
+                                    } else if ui.button("设为中继节点").clicked() {
+                                        set_relay_cmd = Some(Some(pid.clone()));
                                         ui.close_menu();
                                     }
-                                } else if ui.button("设为中继节点").clicked() {
-                                    set_relay_cmd = Some(Some(pid.clone()));
-                                    ui.close_menu();
                                 }
                             });
                         }
@@ -1250,6 +1594,9 @@ impl OneTableApp {
         }
         if add_direct_clicked {
             self.add_direct_peer_from_input();
+        }
+        if let Some(target) = share_to_peer {
+            self.start_sharing_to(target);
         }
         if let Some(target) = set_relay_cmd {
             if let Some(handle) = &self.signal {
@@ -1335,6 +1682,7 @@ impl eframe::App for OneTableApp {
             Page::OnlineRoom { is_host } => self.render_online_room(ctx, is_host),
             Page::InRoom => self.render_in_room(ctx),
         }
+        self.render_remote_viewer(ctx);
     }
 }
 

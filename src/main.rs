@@ -4,6 +4,8 @@ mod app;
 mod config;
 mod direct;
 mod kernel;
+mod remote;
+mod remote_ui;
 mod signal;
 
 use eframe::egui;
