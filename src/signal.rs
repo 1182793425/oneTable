@@ -51,7 +51,10 @@ pub struct RoomSummary {
 pub enum SignalCmd {
     LeaveAndClose,
     SetManualRelay(Option<String>),
-    UpdateCandidates(Vec<CandidateAddr>),
+    UpdateCandidates {
+        candidates: Vec<CandidateAddr>,
+        nat_type: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -196,13 +199,16 @@ pub fn connect_and_enter(
                         });
                         let _ = socket.send(Message::Text(msg.to_string().into()));
                     }
-                    SignalCmd::UpdateCandidates(candidates) => {
+                    SignalCmd::UpdateCandidates {
+                        candidates,
+                        nat_type,
+                    } => {
                         let has_ipv6 = candidates.iter().any(|c| c.kind == "ipv6");
                         let msg = serde_json::json!({
                             "type": "update_candidates",
                             "candidates": candidates,
                             "network": {
-                                "nat_type": "unknown",
+                                "nat_type": nat_type,
                                 "has_ipv6": has_ipv6,
                                 "allow_relay": true,
                             },

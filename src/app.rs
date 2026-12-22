@@ -5,7 +5,7 @@ use eframe::egui;
 use crate::{
     config::LocalConfig,
     direct::{self, DirectInvite},
-    kernel::{self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, TransferSnapshot},
+    kernel::{self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind, TransferSnapshot},
     signal::{self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
 };
 
@@ -36,6 +36,7 @@ struct ActiveRoom {
     peers: Vec<BootstrapPeer>,
     relay_manual: bool,
     my_direct_link: String,
+    local_nat: NatKind,
     peer_status: HashMap<String, PeerLinkStatus>,
 }
 
@@ -248,6 +249,7 @@ impl OneTableApp {
             peers,
             relay_manual: false,
             my_direct_link: String::new(),
+            local_nat: NatKind::Unknown,
             peer_status: HashMap::new(),
         });
         self.direct_link_input.clear();
@@ -370,6 +372,7 @@ impl OneTableApp {
                         peers,
                         relay_manual: false,
                         my_direct_link: String::new(),
+                        local_nat: NatKind::Unknown,
                         peer_status: HashMap::new(),
                     });
                     self.page = Page::InRoom;
@@ -476,12 +479,19 @@ impl OneTableApp {
         }
         for ev in p2p_events {
             match ev {
-                KernelEvent::LocalCandidates(cands) => {
+                KernelEvent::LocalCandidates {
+                    candidates: cands,
+                    nat_kind,
+                } => {
                     if let Some(sig) = &self.signal {
-                        let _ = sig.cmd_tx.send(SignalCmd::UpdateCandidates(cands.clone()));
+                        let _ = sig.cmd_tx.send(SignalCmd::UpdateCandidates {
+                            candidates: cands.clone(),
+                            nat_type: nat_kind.as_signal_str().to_string(),
+                        });
                     }
                     if let Some(room) = &mut self.active_room {
                         room.self_peer.candidates = cands.clone();
+                        room.local_nat = nat_kind;
                         if room.is_direct {
                             let inv = DirectInvite {
                                 peer_id: room.self_peer.identity.peer_id.clone(),
@@ -490,7 +500,10 @@ impl OneTableApp {
                             };
                             room.my_direct_link = direct::encode_link(&inv);
                             self.status_is_error = false;
-                            self.status_text = "直连链接已生成，可复制发给好友".to_string();
+                            self.status_text = format!(
+                                "直连链接已生成 · 本机 {}",
+                                nat_kind.label_zh()
+                            );
                         }
                     }
                 }
@@ -543,7 +556,7 @@ impl OneTableApp {
                         }
                     }
                 }
-                KernelEvent::NeedReconnectRefresh { .. } => {
+                KernelEvent::NeedReconnectRefresh => {
                     if let Some(p2p) = &self.p2p {
                         let _ = p2p.cmd_tx.send(KernelCmd::RefreshCandidates);
                     }
@@ -859,6 +872,7 @@ impl OneTableApp {
             return;
         };
 
+        let local_nat = room.local_nat;
         let is_direct = room.is_direct;
         let my_direct_link = room.my_direct_link.clone();
         let room_title = room.summary.name.clone();
@@ -1054,7 +1068,15 @@ impl OneTableApp {
                         let pstat = status_snapshot.get(pid);
                         let is_alive = *is_me || pstat.map(|s| s.mode != LinkMode::Probing).unwrap_or(false);
                         let (rtt_label, rtt_color, rtt_tip) = if *is_me {
-                            ("本机".to_string(), egui::Color32::GRAY, None)
+                            (
+                                local_nat.label_zh().to_string(),
+                                match local_nat {
+                                    NatKind::Cone => egui::Color32::from_rgb(15, 118, 110),
+                                    NatKind::Symmetric => egui::Color32::from_rgb(217, 119, 6),
+                                    NatKind::Unknown => egui::Color32::GRAY,
+                                },
+                                Some("本机 NAT 类型（锥形易直连，对称型需 IPv6 或中继）".to_string()),
+                            )
                         } else if let Some(s) = pstat {
                             let tip = if s.stats.relay_forwarded_total > 0 {
                                 format!(

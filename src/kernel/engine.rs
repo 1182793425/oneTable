@@ -56,9 +56,37 @@ pub enum KernelCmd {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatKind {
+    Unknown,
+    Cone,
+    Symmetric,
+}
+
+impl NatKind {
+    pub fn as_signal_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Cone => "full_cone",
+            Self::Symmetric => "symmetric",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Unknown => "检测中",
+            Self::Cone => "锥形 NAT",
+            Self::Symmetric => "对称型 NAT",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum KernelEvent {
-    LocalCandidates(Vec<CandidateAddr>),
+    LocalCandidates {
+        candidates: Vec<CandidateAddr>,
+        nat_kind: NatKind,
+    },
     PeerUpdate {
         peer_id: String,
         mode: LinkMode,
@@ -67,9 +95,7 @@ pub enum KernelEvent {
         stats: TransferSnapshot,
     },
     /// Fired when a previously connected direct peer drops and STUN/candidate refresh is recommended.
-    NeedReconnectRefresh {
-        peer_id: String,
-    },
+    NeedReconnectRefresh,
     #[allow(dead_code)]
     DataReceived {
         from_peer_id: String,
@@ -173,8 +199,8 @@ fn query_stun(sock: &UdpSocket, stun_server: &str) -> Option<SocketAddr> {
 fn gather_candidates(
     sock_v4: &UdpSocket,
     sock_v6: Option<&UdpSocket>,
-    emit_immediate: &impl Fn(Vec<CandidateAddr>),
-) -> Vec<CandidateAddr> {
+    emit_immediate: &impl Fn(Vec<CandidateAddr>, NatKind),
+) -> (Vec<CandidateAddr>, NatKind) {
     let mut candidates = Vec::new();
     let v4_port = sock_v4.local_addr().map(|a| a.port()).unwrap_or(0);
 
@@ -198,29 +224,50 @@ fn gather_candidates(
     }
 
     if !candidates.is_empty() {
-        emit_immediate(candidates.clone());
+        emit_immediate(candidates.clone(), NatKind::Unknown);
     }
 
-    // 3. Public IPv4 STUN srflx (for cross-NAT P2P hole punching)
+    // 3. Query two independent domestic/global STUN servers on the SAME UDP socket
+    //    to accurately classify Cone vs Symmetric NAT and pick the real domestic IP.
+    let mut mapped_ports: Vec<SocketAddr> = Vec::new();
     for stun in [
         "stun.miwifi.com:3478",
-        "stun.qq.com:3478",
+        "stun.chat.bilibili.com:3478",
         "stun.cloudflare.com:3478",
     ] {
         if let Some(pub_addr) = query_stun(sock_v4, stun) {
-            let entry = CandidateAddr {
-                addr: pub_addr.to_string(),
-                kind: "srflx".to_string(),
-            };
-            if !candidates.contains(&entry) {
-                candidates.push(entry);
-                emit_immediate(candidates.clone());
+            // Only add the FIRST domestic reflexive IP to candidates so proxy split-tunneling
+            // doesn't pollute the candidate list with an unusable overseas exit IP.
+            if mapped_ports.is_empty() {
+                let entry = CandidateAddr {
+                    addr: pub_addr.to_string(),
+                    kind: "srflx".to_string(),
+                };
+                if !candidates.contains(&entry) {
+                    candidates.push(entry);
+                }
             }
-            break;
+            mapped_ports.push(pub_addr);
+            if mapped_ports.len() >= 2 {
+                break;
+            }
         }
     }
 
-    candidates
+    let nat_kind = if mapped_ports.len() >= 2 {
+        if mapped_ports[0].port() == mapped_ports[1].port() {
+            NatKind::Cone
+        } else {
+            NatKind::Symmetric
+        }
+    } else if mapped_ports.len() == 1 {
+        NatKind::Cone
+    } else {
+        NatKind::Unknown
+    };
+
+    emit_immediate(candidates.clone(), nat_kind);
+    (candidates, nat_kind)
 }
 
 fn send_udp_dual(sock_v4: &UdpSocket, sock_v6: Option<&UdpSocket>, data: &[u8], addr: SocketAddr) -> bool {
@@ -255,12 +302,12 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
         };
         let sock_v6 = UdpSocket::bind("[::]:0").ok();
 
-        let cands = gather_candidates(&sock_v4, sock_v6.as_ref(), &|list| {
-            emit(KernelEvent::LocalCandidates(list));
+        let _ = gather_candidates(&sock_v4, sock_v6.as_ref(), &|candidates, nat_kind| {
+            emit(KernelEvent::LocalCandidates {
+                candidates,
+                nat_kind,
+            });
         });
-        if cands.is_empty() {
-            emit(KernelEvent::LocalCandidates(cands));
-        }
 
         let _ = sock_v4.set_read_timeout(Some(Duration::from_millis(25)));
         if let Some(ref s6) = sock_v6 {
@@ -294,12 +341,12 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                         peers.remove(&pid);
                     }
                     KernelCmd::RefreshCandidates => {
-                        let refreshed = gather_candidates(&sock_v4, sock_v6.as_ref(), &|list| {
-                            emit(KernelEvent::LocalCandidates(list));
+                        let _ = gather_candidates(&sock_v4, sock_v6.as_ref(), &|candidates, nat_kind| {
+                            emit(KernelEvent::LocalCandidates {
+                                candidates,
+                                nat_kind,
+                            });
                         });
-                        if refreshed.is_empty() {
-                            emit(KernelEvent::LocalCandidates(refreshed));
-                        }
                         let _ = sock_v4.set_read_timeout(Some(Duration::from_millis(25)));
                     }
                     KernelCmd::SendData {
@@ -339,9 +386,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                         .map(|l| l.should_request_reconnect(now))
                         .unwrap_or(false);
                     if need_refresh {
-                        emit(KernelEvent::NeedReconnectRefresh {
-                            peer_id: pid.clone(),
-                        });
+                        emit(KernelEvent::NeedReconnectRefresh);
                     }
 
                     let (seq, candidates) = {
