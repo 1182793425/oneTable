@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod signal;
 
 use eframe::egui;
 

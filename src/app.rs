@@ -1,6 +1,9 @@
 use eframe::egui;
 
-use crate::config::LocalConfig;
+use crate::{
+    config::LocalConfig,
+    signal::{self, BootstrapPeer, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
+};
 
 const ROW_H: f32 = 28.0;
 const BTN_LEFT_W: f32 = 82.0;
@@ -12,7 +15,15 @@ enum Page {
     Home,
     Settings,
     OnlineRoom { is_host: bool },
+    InRoom,
     DirectRoom { is_host: bool },
+}
+
+struct ActiveRoom {
+    summary: RoomSummary,
+    self_peer: BootstrapPeer,
+    peers: Vec<BootstrapPeer>,
+    relay_manual: bool,
 }
 
 pub struct OneTableApp {
@@ -22,13 +33,18 @@ pub struct OneTableApp {
     nickname: String,
     server_url: String,
 
-    // Online room (via signalbox server)
+    // Online room form
     room_name: String,
     room_password: String,
     join_room_id: String,
 
     // Direct mode (no server)
     direct_link_input: String,
+
+    // Live signaling state
+    signal: Option<SignalHandle>,
+    active_room: Option<ActiveRoom>,
+    connecting: bool,
 
     status_text: String,
     status_is_error: bool,
@@ -49,6 +65,9 @@ impl OneTableApp {
             room_password: String::new(),
             join_room_id: String::new(),
             direct_link_input: String::new(),
+            signal: None,
+            active_room: None,
+            connecting: false,
             status_text: "就绪".to_string(),
             status_is_error: false,
         }
@@ -68,21 +87,175 @@ impl OneTableApp {
         Some(nick)
     }
 
-    fn fixed_input(ui: &mut egui::Ui, value: &mut String, width: f32, hint: &str, password: bool) {
+    fn start_online_action(&mut self, ctx: &egui::Context, is_host: bool) {
+        if self.connecting {
+            return;
+        }
+        let Some(nick) = self.save_nickname() else {
+            return;
+        };
+        let pw = {
+            let trimmed = self.room_password.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
+        let action = if is_host {
+            let name = self.room_name.trim();
+            let final_name = if name.is_empty() {
+                format!("{nick}的房间")
+            } else {
+                name.to_string()
+            };
+            StartAction::CreateRoom {
+                name: final_name,
+                password: pw,
+            }
+        } else {
+            let rid = self.join_room_id.trim();
+            if rid.is_empty() {
+                self.status_is_error = true;
+                self.status_text = "请输入房间号".to_string();
+                return;
+            }
+            StartAction::JoinRoom {
+                room_id: rid.to_string(),
+                password: pw,
+            }
+        };
+
+        // Tear down any previous handle.
+        if let Some(prev) = self.signal.take() {
+            let _ = prev.cmd_tx.send(SignalCmd::LeaveAndClose);
+        }
+
+        self.connecting = true;
+        self.status_is_error = false;
+        self.status_text = "正在连接信令服务器…".to_string();
+        self.signal = Some(signal::connect_and_enter(
+            self.config.server_url.clone(),
+            nick,
+            action,
+            ctx.clone(),
+        ));
+    }
+
+    fn leave_room(&mut self, ctx: &egui::Context) {
+        if let Some(handle) = self.signal.take() {
+            let _ = handle.cmd_tx.send(SignalCmd::LeaveAndClose);
+        }
+        self.active_room = None;
+        self.connecting = false;
+        self.page = Page::Home;
+        self.status_is_error = false;
+        self.status_text = "已离开房间".to_string();
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(360.0, 270.0)));
+    }
+
+    fn poll_signal(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(handle) = &self.signal {
+            while let Ok(ev) = handle.evt_rx.try_recv() {
+                events.push(ev);
+            }
+        }
+
+        for ev in events {
+            match ev {
+                SignalEvent::Connecting => {
+                    self.connecting = true;
+                    self.status_is_error = false;
+                    self.status_text = "正在连接信令服务器…".to_string();
+                }
+                SignalEvent::RoomJoined {
+                    room,
+                    self_peer,
+                    peers,
+                } => {
+                    self.connecting = false;
+                    self.status_is_error = false;
+                    self.status_text = format!("已加入房间 {}（{} 人）", room.id, peers.len() + 1);
+                    self.active_room = Some(ActiveRoom {
+                        summary: room,
+                        self_peer,
+                        peers,
+                        relay_manual: false,
+                    });
+                    self.page = Page::InRoom;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 460.0)));
+                }
+                SignalEvent::PeerJoined(peer) => {
+                    if let Some(room) = &mut self.active_room {
+                        room.peers.retain(|p| p.identity.peer_id != peer.identity.peer_id);
+                        let name = peer.identity.display_name.clone();
+                        room.peers.push(peer);
+                        room.summary.member_count = room.peers.len() + 1;
+                        self.status_is_error = false;
+                        self.status_text = format!("{name} 加入房间");
+                    }
+                }
+                SignalEvent::PeerLeft(peer_id) => {
+                    if let Some(room) = &mut self.active_room {
+                        room.peers.retain(|p| p.identity.peer_id != peer_id);
+                        room.summary.member_count = room.peers.len() + 1;
+                        self.status_is_error = false;
+                        self.status_text = "有成员离开房间".to_string();
+                    }
+                }
+                SignalEvent::RelayChanged {
+                    relay_peer_id,
+                    manual,
+                } => {
+                    if let Some(room) = &mut self.active_room {
+                        room.summary.relay_peer_id = relay_peer_id;
+                        room.relay_manual = manual;
+                    }
+                }
+                SignalEvent::Kicked(reason) => {
+                    self.signal = None;
+                    self.active_room = None;
+                    self.connecting = false;
+                    self.page = Page::Home;
+                    self.status_is_error = true;
+                    self.status_text = reason;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(360.0, 270.0)));
+                }
+                SignalEvent::Error(msg) => {
+                    self.connecting = false;
+                    self.status_is_error = true;
+                    self.status_text = msg;
+                }
+                SignalEvent::Disconnected(reason) => {
+                    self.signal = None;
+                    self.connecting = false;
+                    if self.active_room.is_some() {
+                        self.active_room = None;
+                        self.page = Page::Home;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(360.0, 270.0)));
+                    }
+                    if !self.status_is_error {
+                        self.status_text = reason;
+                    }
+                }
+            }
+        }
+    }
+
+    fn fixed_input(ui: &mut egui::Ui, value: &mut String, width: f32, hint: &str, password: bool) -> egui::Response {
         ui.add_sized(
             [width, ROW_H],
             egui::TextEdit::singleline(value)
                 .password(password)
                 .hint_text(hint)
                 .vertical_align(egui::Align::Center),
-        );
+        )
     }
 
     fn fixed_label(ui: &mut egui::Ui, text: &str, width: f32) {
-        ui.add_sized(
-            [width, ROW_H],
-            egui::Label::new(text).selectable(false),
-        );
+        ui.add_sized([width, ROW_H], egui::Label::new(text).selectable(false));
     }
 
     fn render_top_bar(
@@ -111,6 +284,7 @@ impl OneTableApp {
                             if self.page == Page::Settings {
                                 self.server_url = self.config.server_url.clone();
                             }
+                            self.connecting = false;
                             self.page = Page::Home;
                             self.status_is_error = false;
                             self.status_text = "就绪".to_string();
@@ -186,7 +360,6 @@ impl OneTableApp {
                 let gap = ui.spacing().item_spacing.x;
                 let total_w = ui.available_width();
 
-                // Row: 昵称
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, ROW_H),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -199,7 +372,6 @@ impl OneTableApp {
 
                 ui.add_space(16.0);
 
-                // Section 1: 通过服务器
                 Self::render_section_header(ui, "通过服务器");
                 ui.add_space(8.0);
                 ui.allocate_ui_with_layout(
@@ -212,16 +384,26 @@ impl OneTableApp {
                         {
                             if self.save_nickname().is_some() {
                                 self.page = Page::OnlineRoom { is_host: true };
-                                self.status_text = "服务器 · 创建房间".to_string();
+                                self.status_is_error = false;
+                                self.status_text = "就绪".to_string();
                             }
                         }
 
                         let input_w = (total_w - BTN_LEFT_W - BTN_JOIN_W - gap * 2.0).max(80.0);
-                        Self::fixed_input(ui, &mut self.join_room_id, input_w, "输入房间号", false);
+                        let resp = Self::fixed_input(
+                            ui,
+                            &mut self.join_room_id,
+                            input_w,
+                            "输入房间号",
+                            false,
+                        );
+                        let enter_join =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                        if ui
-                            .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
-                            .clicked()
+                        if enter_join
+                            || ui
+                                .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
+                                .clicked()
                         {
                             if self.save_nickname().is_some() {
                                 if self.join_room_id.trim().is_empty() {
@@ -229,8 +411,8 @@ impl OneTableApp {
                                     self.status_text = "请输入房间号".to_string();
                                 } else {
                                     self.page = Page::OnlineRoom { is_host: false };
-                                    self.status_text =
-                                        format!("准备加入房间 {}", self.join_room_id.trim());
+                                    self.status_is_error = false;
+                                    self.status_text = "就绪".to_string();
                                 }
                             }
                         }
@@ -239,7 +421,6 @@ impl OneTableApp {
 
                 ui.add_space(16.0);
 
-                // Section 2: 无服务器直连
                 Self::render_section_header(ui, "无服务器直连");
                 ui.add_space(8.0);
                 ui.allocate_ui_with_layout(
@@ -324,22 +505,269 @@ impl OneTableApp {
 
                 ui.add_space(10.0);
 
+                let mut submit = false;
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, ROW_H),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         Self::fixed_label(ui, "密码", LABEL_W);
-                        Self::fixed_input(ui, &mut self.room_password, input_w, "可选", true);
+                        let resp =
+                            Self::fixed_input(ui, &mut self.room_password, input_w, "可选", true);
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
                     },
                 );
 
                 ui.add_space(14.0);
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(LABEL_W + gap);
+                        let label = if self.connecting {
+                            "连接中…"
+                        } else if is_host {
+                            "创建并进入"
+                        } else {
+                            "加入房间"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.connecting,
+                                egui::Button::new(label).min_size(egui::vec2(98.0, ROW_H)),
+                            )
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                    },
+                );
+
+                if submit {
+                    self.start_online_action(ctx, is_host);
+                }
+
+                ui.add_space(12.0);
                 ui.label(
                     egui::RichText::new(format!("信令：{}", self.config.server_url))
                         .size(11.5)
                         .color(egui::Color32::GRAY),
                 );
             });
+    }
+
+    fn render_in_room(&mut self, ctx: &egui::Context) {
+        let Some(room) = self.active_room.as_ref() else {
+            self.page = Page::Home;
+            return;
+        };
+
+        let room_title = room.summary.name.clone();
+        let room_id = room.summary.id.clone();
+        let my_id = room.self_peer.identity.peer_id.clone();
+        let my_ip = room
+            .self_peer
+            .identity
+            .virtual_ip
+            .clone()
+            .unwrap_or_else(|| "—".to_string());
+        let host_id = room.summary.host_id.clone();
+        let is_host = host_id == my_id;
+        let relay_id = room.summary.relay_peer_id.clone();
+        let relay_manual = room.relay_manual;
+
+        let mut all_members: Vec<(BootstrapPeer, bool)> = vec![(room.self_peer.clone(), true)];
+        for p in &room.peers {
+            all_members.push((p.clone(), false));
+        }
+
+        let mut leave_clicked = false;
+        let mut copy_clicked = false;
+        let mut set_relay_cmd: Option<Option<String>> = None;
+
+        // Top bar
+        egui::TopBottomPanel::top("room_top_bar")
+            .exact_height(36.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(245, 245, 245))
+                    .stroke(egui::Stroke::new(
+                        0.5_f32,
+                        egui::Color32::from_rgb(212, 212, 216),
+                    ))
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(rect.center(), 4.0, egui::Color32::from_rgb(22, 163, 74));
+                    ui.label(egui::RichText::new(&room_title).strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_sized([52.0, 22.0], egui::Button::new("离开")).clicked() {
+                            leave_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        // Room ID + Virtual IP strip
+        egui::TopBottomPanel::top("room_info_bar")
+            .exact_height(30.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(250, 250, 250))
+                    .stroke(egui::Stroke::new(
+                        0.5_f32,
+                        egui::Color32::from_rgb(228, 228, 231),
+                    ))
+                    .inner_margin(egui::Margin::symmetric(12, 3)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("房间号 {room_id}"))
+                            .size(12.0)
+                            .monospace(),
+                    );
+                    if ui.add_sized([40.0, 20.0], egui::Button::new("复制")).clicked() {
+                        copy_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("本机 {my_ip}"))
+                                .size(12.0)
+                                .monospace()
+                                .color(egui::Color32::from_rgb(82, 82, 91)),
+                        );
+                    });
+                });
+            });
+
+        self.render_status_bar(ctx);
+
+        // Dense Radmin-style member list
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(10, 10)),
+            )
+            .show(ctx, |ui| {
+                Self::render_section_header(ui, &format!("在线成员（{}）", all_members.len()));
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (peer, is_me) in &all_members {
+                        let pid = &peer.identity.peer_id;
+                        let is_peer_host = pid == &host_id;
+                        let is_relay = relay_id.as_deref() == Some(pid.as_str());
+                        let vip = peer
+                            .identity
+                            .virtual_ip
+                            .as_deref()
+                            .unwrap_or("—");
+
+                        egui::Frame::NONE
+                            .fill(if *is_me {
+                                egui::Color32::from_rgb(248, 250, 252)
+                            } else {
+                                egui::Color32::WHITE
+                            })
+                            .stroke(egui::Stroke::new(
+                                0.5_f32,
+                                egui::Color32::from_rgb(235, 235, 238),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(3))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 22.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(7.0, 7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            rect.center(),
+                                            3.5,
+                                            egui::Color32::from_rgb(22, 163, 74),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&peer.identity.display_name)
+                                                .strong()
+                                                .size(12.5),
+                                        );
+                                        if *is_me {
+                                            ui.label(
+                                                egui::RichText::new("我")
+                                                    .size(11.0)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                        }
+                                        if is_peer_host {
+                                            ui.label(
+                                                egui::RichText::new("[房主]")
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_rgb(37, 99, 235)),
+                                            );
+                                        }
+                                        if is_relay {
+                                            ui.label(
+                                                egui::RichText::new(if relay_manual {
+                                                    "[中继·手动]"
+                                                } else {
+                                                    "[中继]"
+                                                })
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(15, 118, 110)),
+                                            );
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if is_host {
+                                                    if is_relay && relay_manual {
+                                                        if ui.small_button("取消中继").clicked() {
+                                                            set_relay_cmd = Some(None);
+                                                        }
+                                                    } else if ui.small_button("设为中继").clicked() {
+                                                        set_relay_cmd = Some(Some(pid.clone()));
+                                                    }
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(vip)
+                                                        .size(11.5)
+                                                        .monospace()
+                                                        .color(egui::Color32::from_rgb(82, 82, 91)),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+
+        if copy_clicked {
+            ctx.copy_text(room_id.clone());
+            self.status_is_error = false;
+            self.status_text = format!("已复制房间号：{room_id}");
+        }
+        if let Some(target) = set_relay_cmd {
+            if let Some(handle) = &self.signal {
+                let _ = handle.cmd_tx.send(SignalCmd::SetManualRelay(target));
+            }
+        }
+        if leave_clicked {
+            self.leave_room(ctx);
+        }
     }
 
     fn render_direct_room(&mut self, ctx: &egui::Context, is_host: bool) {
@@ -456,10 +884,12 @@ impl OneTableApp {
 
 impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_signal(ctx);
         match self.page {
             Page::Home => self.render_home(ctx),
             Page::Settings => self.render_settings(ctx),
             Page::OnlineRoom { is_host } => self.render_online_room(ctx, is_host),
+            Page::InRoom => self.render_in_room(ctx),
             Page::DirectRoom { is_host } => self.render_direct_room(ctx, is_host),
         }
     }
