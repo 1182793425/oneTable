@@ -5,6 +5,7 @@ use eframe::egui;
 use crate::{
     config::LocalConfig,
     direct::{self, DirectInvite},
+    file_transfer::{self, FileTransferManager, TransferDirection, TransferState},
     kernel::{self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind, TransferSnapshot},
     remote::{self, ControlMsg, RemoteConfig, ResolutionPreset, PKT_CONTROL_JSON, PKT_FRAME_CHUNK},
     remote_ui::{self, RemoteViewer, ShareSender},
@@ -78,6 +79,9 @@ pub struct OneTableApp {
     update_downloading: bool,
     available_update: Option<RemoteVersionInfo>,
 
+    // Direct TCP file transfer
+    file_transfers: FileTransferManager,
+
     status_text: String,
     status_is_error: bool,
 }
@@ -110,6 +114,7 @@ impl OneTableApp {
             update_checking: false,
             update_downloading: false,
             available_update: None,
+            file_transfers: FileTransferManager::new(),
             status_text: "就绪".to_string(),
             status_is_error: false,
         }
@@ -330,6 +335,51 @@ impl OneTableApp {
             self.direct_link_input.clear();
             self.status_is_error = false;
             self.status_text = format!("已添加 {name}，正在尝试直连…");
+        }
+    }
+
+    fn start_send_file_to(&mut self, ctx: &egui::Context, target_peer_id: String) {
+        let Some(path) = file_transfer::pick_file_dialog() else {
+            return;
+        };
+        let peer_name = self
+            .active_room
+            .as_ref()
+            .and_then(|r| {
+                r.peers
+                    .iter()
+                    .find(|p| p.identity.peer_id == target_peer_id)
+                    .map(|p| p.identity.display_name.clone())
+            })
+            .unwrap_or_else(|| "对方".to_string());
+        let id = self.file_transfers.alloc_id();
+        match self
+            .file_transfers
+            .start_send(id, peer_name.clone(), path, ctx.clone())
+        {
+            Ok((port, name, size)) => {
+                if let Some(p2p) = &self.p2p {
+                    remote_ui::send_control(
+                        &p2p.cmd_tx,
+                        &target_peer_id,
+                        &ControlMsg::FileOffer {
+                            id,
+                            name: name.clone(),
+                            size,
+                            port,
+                        },
+                    );
+                }
+                self.status_is_error = false;
+                self.status_text = format!(
+                    "准备发送 {name} ({}) 给 {peer_name}",
+                    file_transfer::format_size(size)
+                );
+            }
+            Err(e) => {
+                self.status_is_error = true;
+                self.status_text = e;
+            }
         }
     }
 
@@ -1006,6 +1056,63 @@ impl OneTableApp {
                                         self.status_text = "对方已停止共享".to_string();
                                     }
                                 }
+                                ControlMsg::FileOffer {
+                                    id,
+                                    name,
+                                    size,
+                                    port,
+                                } => {
+                                    let endpoint_ip = self
+                                        .active_room
+                                        .as_ref()
+                                        .and_then(|r| r.peer_status.get(&from_peer_id))
+                                        .and_then(|s| s.endpoint.as_deref())
+                                        .and_then(|ep| ep.parse::<std::net::SocketAddr>().ok())
+                                        .map(|sa| sa.ip());
+                                    let peer_name = self
+                                        .active_room
+                                        .as_ref()
+                                        .and_then(|r| {
+                                            r.peers
+                                                .iter()
+                                                .find(|p| p.identity.peer_id == from_peer_id)
+                                                .map(|p| p.identity.display_name.clone())
+                                        })
+                                        .unwrap_or_else(|| "对方".to_string());
+                                    if let Some(ip) = endpoint_ip {
+                                        self.file_transfers.start_receive(
+                                            id,
+                                            peer_name.clone(),
+                                            ip,
+                                            port,
+                                            name.clone(),
+                                            size,
+                                            ctx.clone(),
+                                        );
+                                        self.status_is_error = false;
+                                        self.status_text = format!(
+                                            "正在接收 {peer_name} 的文件：{name} ({})",
+                                            file_transfer::format_size(size)
+                                        );
+                                    } else {
+                                        if let Some(p2p) = &self.p2p {
+                                            remote_ui::send_control(
+                                                &p2p.cmd_tx,
+                                                &from_peer_id,
+                                                &ControlMsg::FileReject { id },
+                                            );
+                                        }
+                                        self.status_is_error = true;
+                                        self.status_text = "未获取对方直连地址，无法接收文件".to_string();
+                                    }
+                                }
+                                ControlMsg::FileReject { id } => {
+                                    if let Some(item) =
+                                        self.file_transfers.items.iter_mut().find(|i| i.id == id)
+                                    {
+                                        item.state = TransferState::Failed("对方无法直连".to_string());
+                                    }
+                                }
                                 other => {
                                     if self.allow_remote_control && self.share_sender.is_some() {
                                         remote::input::apply_input(&other);
@@ -1477,6 +1584,7 @@ impl OneTableApp {
         let mut set_relay_cmd: Option<Option<String>> = None;
         let mut share_to_peer: Option<String> = None;
         let mut watch_peer: Option<String> = None;
+        let mut send_file_to: Option<String> = None;
 
         // Expire stale peer-sharing indicators after 4s without packets
         let now = std::time::Instant::now();
@@ -1868,6 +1976,10 @@ impl OneTableApp {
                                     share_to_peer = Some(pid.clone());
                                     ui.close_menu();
                                 }
+                                if ui.button("发送文件…").clicked() {
+                                    send_file_to = Some(pid.clone());
+                                    ui.close_menu();
+                                }
                                 if !is_direct && is_host {
                                     if is_relay && relay_manual {
                                         if ui.button("取消手动中继").clicked() {
@@ -1884,6 +1996,96 @@ impl OneTableApp {
                         ui.add_space(4.0);
                     }
                 });
+
+                if !self.file_transfers.items.is_empty() {
+                    ui.add_space(10.0);
+                    Self::render_section_header(ui, "文件传输（TCP 直连）");
+                    ui.add_space(4.0);
+                    for item in &self.file_transfers.items {
+                        let arrow = match item.direction {
+                            TransferDirection::Send => "↑",
+                            TransferDirection::Receive => "↓",
+                        };
+                        let pct = if item.total > 0 {
+                            (item.transferred as f32 / item.total as f32).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(247, 247, 248))
+                            .corner_radius(egui::CornerRadius::same(3))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{arrow} {}", item.file_name))
+                                            .size(11.5)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| match &item.state {
+                                            TransferState::Done(p) => {
+                                                if ui.small_button("打开位置").clicked() {
+                                                    #[cfg(windows)]
+                                                    {
+                                                        use std::os::windows::process::CommandExt;
+                                                        let arg = format!("/select,\"{}\"", p.to_string_lossy());
+                                                        let _ = std::process::Command::new("explorer.exe")
+                                                            .raw_arg(arg)
+                                                            .spawn();
+                                                    }
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "完成 · {} · {:.1}s",
+                                                        file_transfer::format_speed(item.speed_bps),
+                                                        item.elapsed_secs
+                                                    ))
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(egui::Color32::from_rgb(22, 163, 74)),
+                                                );
+                                            }
+                                            TransferState::Failed(msg) => {
+                                                ui.label(
+                                                    egui::RichText::new(msg)
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(220, 38, 38)),
+                                                );
+                                            }
+                                            TransferState::WaitingPeer => {
+                                                ui.label(
+                                                    egui::RichText::new("等待连接…")
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(217, 119, 6)),
+                                                );
+                                            }
+                                            TransferState::Active => {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} / {} · {}",
+                                                        file_transfer::format_size(item.transferred),
+                                                        file_transfer::format_size(item.total),
+                                                        file_transfer::format_speed(item.speed_bps),
+                                                    ))
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(egui::Color32::from_rgb(37, 99, 235)),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add(
+                                    egui::ProgressBar::new(pct)
+                                        .desired_height(4.0)
+                                        .corner_radius(egui::CornerRadius::same(2)),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+                }
             });
 
         if copy_clicked {
@@ -1904,6 +2106,9 @@ impl OneTableApp {
         }
         if let Some(target) = watch_peer {
             self.open_remote_viewer(ctx, target);
+        }
+        if let Some(target) = send_file_to {
+            self.start_send_file_to(ctx, target);
         }
         if let Some(target) = set_relay_cmd {
             if let Some(handle) = &self.signal {
@@ -2036,6 +2241,7 @@ impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_signal(ctx);
         self.poll_updater(ctx);
+        self.file_transfers.poll();
         match self.page {
             Page::Home => self.render_home(ctx),
             Page::Settings => self.render_settings(ctx),

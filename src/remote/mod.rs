@@ -92,6 +92,15 @@ pub enum ControlMsg {
     MouseButton { button: u8, down: bool }, // 0=left, 1=right, 2=middle
     MouseWheel { delta_y: f32 },
     Key { vk: u16, down: bool },
+    FileOffer {
+        id: u64,
+        name: String,
+        size: u64,
+        port: u16,
+    },
+    FileReject {
+        id: u64,
+    },
 }
 
 pub fn encode_control(msg: &ControlMsg) -> Vec<u8> {

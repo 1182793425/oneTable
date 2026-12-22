@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod direct;
+mod file_transfer;
 mod kernel;
 mod remote;
 mod remote_ui;
