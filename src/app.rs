@@ -36,6 +36,7 @@ pub struct OneTableApp {
     display_name: String,
 
     busy: bool,
+    settings_open: bool,
     status_text: String,
     status_is_error: bool,
 
@@ -60,6 +61,7 @@ impl OneTableApp {
             password: String::new(),
             display_name: String::new(),
             busy: false,
+            settings_open: false,
             status_text: "就绪".to_string(),
             status_is_error: false,
             tx,
@@ -182,7 +184,59 @@ impl OneTableApp {
         self.session = Session::SignedOut;
         self.status_is_error = false;
         self.status_text = "已退出".to_string();
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(360.0, 340.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(340.0, 270.0)));
+    }
+
+    fn render_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = self.settings_open;
+        let mut save_clicked = false;
+        let mut reset_clicked = false;
+
+        egui::Window::new("设置")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(290.0, 110.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("信令服务器地址").size(12.0).color(egui::Color32::GRAY));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.server_url)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(crate::config::DEFAULT_SERVER_URL),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        save_clicked = true;
+                    }
+                    if ui.button("恢复默认").clicked() {
+                        reset_clicked = true;
+                    }
+                });
+            });
+
+        if reset_clicked {
+            self.server_url = crate::config::DEFAULT_SERVER_URL.to_string();
+        }
+        if save_clicked {
+            let trimmed = self.server_url.trim().to_string();
+            if trimmed.is_empty() {
+                self.status_is_error = true;
+                self.status_text = "服务器地址不能为空".to_string();
+            } else {
+                self.server_url = trimmed.clone();
+                self.config.server_url = trimmed;
+                self.config.save();
+                self.status_is_error = false;
+                self.status_text = "已保存服务器设置".to_string();
+                open = false;
+            }
+        }
+        self.settings_open = open;
     }
 
     fn render_status_bar(&self, ctx: &egui::Context) {
@@ -220,6 +274,9 @@ impl OneTableApp {
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new("oneTable").strong().size(13.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("设置").clicked() {
+                            self.settings_open = true;
+                        }
                         if ui
                             .selectable_label(self.tab == AuthTab::Register, "注册")
                             .clicked()
@@ -253,14 +310,6 @@ impl OneTableApp {
                     .num_columns(2)
                     .spacing([10.0, 10.0])
                     .show(ui, |ui| {
-                        ui.label("服务器");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.server_url)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("http://121.36.250.174:8090"),
-                        );
-                        ui.end_row();
-
                         ui.label("用户名");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.username)
@@ -359,6 +408,9 @@ impl OneTableApp {
                         if ui.small_button("退出").clicked() {
                             self.do_logout(ctx);
                         }
+                        if ui.small_button("设置").clicked() {
+                            self.settings_open = true;
+                        }
                     });
                 });
             });
@@ -406,6 +458,7 @@ impl eframe::App for OneTableApp {
             Session::SignedOut => self.render_signed_out(ctx),
             _ => self.render_signed_in(ctx),
         }
+        self.render_settings_dialog(ctx);
     }
 }
 
