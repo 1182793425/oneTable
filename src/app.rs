@@ -531,13 +531,13 @@ impl OneTableApp {
         show_settings: bool,
     ) {
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(34.0)
+            .exact_height(34.0).show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(245, 245, 245))
                     .stroke(egui::Stroke::new(
-                        0.5_f32,
-                        egui::Color32::from_rgb(212, 212, 216),
+                        1.0_f32,
+                        egui::Color32::from_rgb(232, 232, 235),
                     ))
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
@@ -565,13 +565,13 @@ impl OneTableApp {
 
     fn render_status_bar(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(24.0)
+            .exact_height(24.0).show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(240, 240, 240))
                     .stroke(egui::Stroke::new(
-                        0.5_f32,
-                        egui::Color32::from_rgb(212, 212, 216),
+                        1.0_f32,
+                        egui::Color32::from_rgb(232, 232, 235),
                     ))
                     .inner_margin(egui::Margin::symmetric(12, 2)),
             )
@@ -863,13 +863,13 @@ impl OneTableApp {
 
         // Top bar
         egui::TopBottomPanel::top("room_top_bar")
-            .exact_height(36.0)
+            .exact_height(36.0).show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(245, 245, 245))
                     .stroke(egui::Stroke::new(
-                        0.5_f32,
-                        egui::Color32::from_rgb(212, 212, 216),
+                        1.0_f32,
+                        egui::Color32::from_rgb(232, 232, 235),
                     ))
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
@@ -890,13 +890,13 @@ impl OneTableApp {
         // Room ID + Virtual IP strip (or Direct link copy/paste strip)
         if !is_direct {
             egui::TopBottomPanel::top("room_info_bar")
-                .exact_height(30.0)
+                .exact_height(30.0).show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(250, 250, 250))
                         .stroke(egui::Stroke::new(
-                            0.5_f32,
-                            egui::Color32::from_rgb(228, 228, 231),
+                            1.0_f32,
+                            egui::Color32::from_rgb(232, 232, 235),
                         ))
                         .inner_margin(egui::Margin::symmetric(12, 3)),
                 )
@@ -922,13 +922,13 @@ impl OneTableApp {
                 });
         } else {
             egui::TopBottomPanel::top("direct_info_bar")
-                .exact_height(84.0)
+                .exact_height(68.0).show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(250, 250, 250))
                         .stroke(egui::Stroke::new(
-                            0.5_f32,
-                            egui::Color32::from_rgb(228, 228, 231),
+                            1.0_f32,
+                            egui::Color32::from_rgb(232, 232, 235),
                         ))
                         .inner_margin(egui::Margin::symmetric(12, 8)),
                 )
@@ -936,7 +936,6 @@ impl OneTableApp {
                     let gap = ui.spacing().item_spacing.x;
                     let total_w = ui.available_width();
 
-                    // Step 1: Copy my link (no ugly raw link text shown)
                     ui.allocate_ui_with_layout(
                         egui::vec2(total_w, 24.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -944,7 +943,7 @@ impl OneTableApp {
                             if ui
                                 .add_enabled(
                                     !my_direct_link.is_empty(),
-                                    egui::Button::new("复制我的链接").min_size(egui::vec2(94.0, 24.0)),
+                                    egui::Button::new("复制我的链接").min_size(egui::vec2(96.0, 24.0)),
                                 )
                                 .clicked()
                             {
@@ -952,9 +951,9 @@ impl OneTableApp {
                             }
                             ui.label(
                                 egui::RichText::new(if my_direct_link.is_empty() {
-                                    "正在生成本机地址…"
+                                    "生成中…"
                                 } else {
-                                    "第 1 步：发给对方（同一局域网只需一方添加）"
+                                    "发给对方"
                                 })
                                 .size(11.5)
                                 .color(egui::Color32::GRAY),
@@ -962,23 +961,17 @@ impl OneTableApp {
                         },
                     );
 
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
 
-                    // Step 2: Paste friend's link
                     ui.allocate_ui_with_layout(
                         egui::vec2(total_w, 24.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.label(
-                                egui::RichText::new("第 2 步")
-                                    .size(11.5)
-                                    .color(egui::Color32::GRAY),
-                            );
-                            let w = (total_w - 46.0 - 52.0 - gap * 2.0).max(80.0);
+                            let w = (total_w - 52.0 - gap).max(80.0);
                             let resp = ui.add_sized(
                                 [w, 24.0],
                                 egui::TextEdit::singleline(&mut self.direct_link_input)
-                                    .hint_text("粘贴对方发来的链接")
+                                    .hint_text("粘贴对方链接")
                                     .vertical_align(egui::Align::Center),
                             );
                             if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -988,26 +981,19 @@ impl OneTableApp {
                             }
                         },
                     );
-
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new("外网直连时，双方互贴一次链接即可完成打洞")
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(140, 140, 150)),
-                    );
                 });
         }
 
 
         // Feature strip: entering a room ONLY keeps P2P heartbeat alive; all features default OFF.
         egui::TopBottomPanel::bottom("room_features_bar")
-            .exact_height(34.0)
+            .exact_height(34.0).show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(250, 250, 250))
                     .stroke(egui::Stroke::new(
-                        0.5_f32,
-                        egui::Color32::from_rgb(228, 228, 231),
+                        1.0_f32,
+                        egui::Color32::from_rgb(232, 232, 235),
                     ))
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
