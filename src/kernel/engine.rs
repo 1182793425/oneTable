@@ -1,16 +1,17 @@
-//! Background UDP smart transport engine.
+//! Dual-stack background UDP smart transport engine.
 //!
-//! Responsibilities:
-//! - Binds a single UDP socket, emits LAN candidate immediately then appends STUN srflx.
-//! - Maintains direct UDP hole-punching + heartbeat pings every 1.2s.
-//! - Automatically switches to relay-via-friend when direct path fails, and back when direct recovers.
-//! - Transparently forwards `FrameKind::Relay` envelopes for other peers (ciphertext-agnostic).
-//! - Exposes `SendData { dst_peer_id, class, payload }` for ALL future services
-//!   (virtual LAN, voice, screen share stripes, remote gamepads, file Swarm).
+//! Automatically detects and races:
+//! - LAN IPv4 direct
+//! - Global IPv6 direct (separate `[::]:0` socket when OS supports IPv6)
+//! - Public IPv4 UDP NAT hole-punching (`srflx` via STUN)
+//! - Relay fallback via the lowest-RTT live friend node
+//!
+//! Continuously promotes better paths, detects link loss, triggers automatic
+//! re-probing, and asks signaling to re-broadcast refreshed candidates.
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::kernel::{
     frame::{Frame, FrameKind, TrafficClass},
-    router::{select_route, ActiveRoute, PeerLink},
+    router::{select_route, ActiveRoute, ChannelKind, PeerLink},
     stats::TransferSnapshot,
 };
 
@@ -32,7 +33,7 @@ pub struct CandidateAddr {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkMode {
-    Direct,
+    Direct { channel: ChannelKind },
     Relay { via_peer_id: String },
     Probing,
 }
@@ -45,7 +46,7 @@ pub enum KernelCmd {
         allow_relay: bool,
     },
     RemovePeer(String),
-    /// Generic service data send — automatically routed via Direct or best live Relay.
+    RefreshCandidates,
     #[allow(dead_code)]
     SendData {
         dst_peer_id: String,
@@ -65,7 +66,10 @@ pub enum KernelEvent {
         endpoint: Option<String>,
         stats: TransferSnapshot,
     },
-    /// Delivered payload from any service (routed via Direct or Relay transparently).
+    /// Fired when a previously connected direct peer drops and STUN/candidate refresh is recommended.
+    NeedReconnectRefresh {
+        peer_id: String,
+    },
     #[allow(dead_code)]
     DataReceived {
         from_peer_id: String,
@@ -86,6 +90,35 @@ fn detect_local_ipv4() -> Option<Ipv4Addr> {
         IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
         _ => None,
     }
+}
+
+fn is_global_ipv6(ip: Ipv6Addr) -> bool {
+    // Exclude loopback (::1), unspecified (::), link-local (fe80::/10), unique-local (fc00::/7), multicast.
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    let first = ip.segments()[0];
+    if (first & 0xffc0) == 0xfe80 || (first & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    true
+}
+
+fn detect_local_ipv6() -> Option<Ipv6Addr> {
+    for probe in ["[2400:3200::1]:80", "[2606:4700:4700::1111]:80"] {
+        if let Ok(sock) = UdpSocket::bind("[::]:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if let IpAddr::V6(ip) = addr.ip() {
+                        if is_global_ipv6(ip) {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn query_stun(sock: &UdpSocket, stun_server: &str) -> Option<SocketAddr> {
@@ -137,9 +170,69 @@ fn query_stun(sock: &UdpSocket, stun_server: &str) -> Option<SocketAddr> {
     None
 }
 
+fn gather_candidates(
+    sock_v4: &UdpSocket,
+    sock_v6: Option<&UdpSocket>,
+    emit_immediate: &impl Fn(Vec<CandidateAddr>),
+) -> Vec<CandidateAddr> {
+    let mut candidates = Vec::new();
+    let v4_port = sock_v4.local_addr().map(|a| a.port()).unwrap_or(0);
+
+    // 1. LAN IPv4 (fastest local discovery — emit immediately!)
+    if let Some(lan_ip) = detect_local_ipv4() {
+        candidates.push(CandidateAddr {
+            addr: format!("{lan_ip}:{v4_port}"),
+            kind: "lan".to_string(),
+        });
+    }
+
+    // 2. Global IPv6 direct (if machine has routable IPv6)
+    if let Some(s6) = sock_v6 {
+        let v6_port = s6.local_addr().map(|a| a.port()).unwrap_or(0);
+        if let Some(g_v6) = detect_local_ipv6() {
+            candidates.push(CandidateAddr {
+                addr: format!("[{g_v6}]:{v6_port}"),
+                kind: "ipv6".to_string(),
+            });
+        }
+    }
+
+    if !candidates.is_empty() {
+        emit_immediate(candidates.clone());
+    }
+
+    // 3. Public IPv4 STUN srflx (for cross-NAT P2P hole punching)
+    for stun in [
+        "stun.miwifi.com:3478",
+        "stun.qq.com:3478",
+        "stun.cloudflare.com:3478",
+    ] {
+        if let Some(pub_addr) = query_stun(sock_v4, stun) {
+            let entry = CandidateAddr {
+                addr: pub_addr.to_string(),
+                kind: "srflx".to_string(),
+            };
+            if !candidates.contains(&entry) {
+                candidates.push(entry);
+                emit_immediate(candidates.clone());
+            }
+            break;
+        }
+    }
+
+    candidates
+}
+
+fn send_udp_dual(sock_v4: &UdpSocket, sock_v6: Option<&UdpSocket>, data: &[u8], addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(_) => sock_v4.send_to(data, addr).is_ok(),
+        SocketAddr::V6(_) => sock_v6.map(|s| s.send_to(data, addr).is_ok()).unwrap_or(false),
+    }
+}
+
 fn route_to_mode(route: &ActiveRoute) -> LinkMode {
     match route {
-        ActiveRoute::Direct { .. } => LinkMode::Direct,
+        ActiveRoute::Direct { kind, .. } => LinkMode::Direct { channel: *kind },
         ActiveRoute::Relay { via_peer_id } => LinkMode::Relay {
             via_peer_id: via_peer_id.clone(),
         },
@@ -157,50 +250,29 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
     };
 
     thread::spawn(move || {
-        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        let Ok(sock_v4) = UdpSocket::bind("0.0.0.0:0") else {
             return;
         };
-        let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        let sock_v6 = UdpSocket::bind("[::]:0").ok();
 
-        // 1. Emit LAN candidate immediately for instant loopback/LAN connectivity.
-        let mut candidates = Vec::new();
-        if let Some(lan_ip) = detect_local_ipv4() {
-            candidates.push(CandidateAddr {
-                addr: format!("{lan_ip}:{local_port}"),
-                kind: "lan".to_string(),
-            });
-            emit(KernelEvent::LocalCandidates(candidates.clone()));
-        }
-        // 2. Append public STUN reflexive address for cross-NAT punching.
-        for stun in [
-            "stun.miwifi.com:3478",
-            "stun.qq.com:3478",
-            "stun.cloudflare.com:3478",
-        ] {
-            if let Some(pub_addr) = query_stun(&sock, stun) {
-                let entry = CandidateAddr {
-                    addr: pub_addr.to_string(),
-                    kind: "srflx".to_string(),
-                };
-                if !candidates.contains(&entry) {
-                    candidates.push(entry);
-                    emit(KernelEvent::LocalCandidates(candidates.clone()));
-                }
-                break;
-            }
-        }
-        if candidates.is_empty() {
-            emit(KernelEvent::LocalCandidates(candidates));
+        let cands = gather_candidates(&sock_v4, sock_v6.as_ref(), &|list| {
+            emit(KernelEvent::LocalCandidates(list));
+        });
+        if cands.is_empty() {
+            emit(KernelEvent::LocalCandidates(cands));
         }
 
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(40)));
+        let _ = sock_v4.set_read_timeout(Some(Duration::from_millis(25)));
+        if let Some(ref s6) = sock_v6 {
+            let _ = s6.set_read_timeout(Some(Duration::from_millis(15)));
+        }
 
         let mut peers: HashMap<String, PeerLink> = HashMap::new();
         let mut last_tick = Instant::now() - Duration::from_secs(5);
+        let mut tick_count: u64 = 0;
         let mut buf = vec![0u8; 65_535];
 
         loop {
-            // 1. Handle commands from UI / future services
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     KernelCmd::UpdatePeer {
@@ -208,18 +280,27 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                         candidates,
                         allow_relay,
                     } => {
-                        let parsed: Vec<SocketAddr> = candidates
-                            .into_iter()
-                            .filter_map(|c| c.addr.parse::<SocketAddr>().ok())
-                            .collect();
                         let entry = peers
                             .entry(peer_id.clone())
                             .or_insert_with(|| PeerLink::new(peer_id));
-                        entry.candidates = parsed;
                         entry.allow_relay = allow_relay;
+                        for c in candidates {
+                            if let Ok(addr) = c.addr.parse::<SocketAddr>() {
+                                entry.add_candidate(addr);
+                            }
+                        }
                     }
                     KernelCmd::RemovePeer(pid) => {
                         peers.remove(&pid);
+                    }
+                    KernelCmd::RefreshCandidates => {
+                        let refreshed = gather_candidates(&sock_v4, sock_v6.as_ref(), &|list| {
+                            emit(KernelEvent::LocalCandidates(list));
+                        });
+                        if refreshed.is_empty() {
+                            emit(KernelEvent::LocalCandidates(refreshed));
+                        }
+                        let _ = sock_v4.set_read_timeout(Some(Duration::from_millis(25)));
                     }
                     KernelCmd::SendData {
                         dst_peer_id,
@@ -227,7 +308,8 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                         payload,
                     } => {
                         send_frame(
-                            &sock,
+                            &sock_v4,
+                            sock_v6.as_ref(),
                             &mut peers,
                             &self_peer_id,
                             &dst_peer_id,
@@ -243,24 +325,36 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
 
             let now = Instant::now();
 
-            // 2. Periodic heartbeat & route refresh every 1.2s
+            // Periodic heartbeat, multi-path upgrade probing, and automatic reconnect.
             if now.duration_since(last_tick) >= Duration::from_millis(1200) {
                 last_tick = now;
+                tick_count += 1;
+                let probe_all_paths = tick_count % 3 == 0;
+
                 let ids: Vec<String> = peers.keys().cloned().collect();
                 for pid in &ids {
                     let route = select_route(&peers, pid, now);
+                    let need_refresh = peers
+                        .get_mut(pid)
+                        .map(|l| l.should_request_reconnect(now))
+                        .unwrap_or(false);
+                    if need_refresh {
+                        emit(KernelEvent::NeedReconnectRefresh {
+                            peer_id: pid.clone(),
+                        });
+                    }
 
-                    let (seq, candidates, active_addr) = {
+                    let (seq, candidates) = {
                         let Some(link) = peers.get_mut(pid) else {
                             continue;
                         };
                         link.seq += 1;
                         link.sent_at.insert(link.seq, now);
-                        if link.sent_at.len() > 20 {
-                            let min_keep = link.seq.saturating_sub(14);
+                        if link.sent_at.len() > 24 {
+                            let min_keep = link.seq.saturating_sub(18);
                             link.sent_at.retain(|k, _| *k >= min_keep);
                         }
-                        (link.seq, link.candidates.clone(), link.active_addr)
+                        (link.seq, link.candidates.clone())
                     };
 
                     let ping_bytes = Frame {
@@ -275,20 +369,28 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                     .encode();
 
                     match &route {
-                        ActiveRoute::Direct { addr } => {
-                            if sock.send_to(&ping_bytes, addr).is_ok() {
+                        ActiveRoute::Direct { addr, .. } => {
+                            if send_udp_dual(&sock_v4, sock_v6.as_ref(), &ping_bytes, *addr) {
                                 if let Some(l) = peers.get_mut(pid) {
                                     l.stats.record_tx(ping_bytes.len());
                                 }
                             }
+                            // Periodically probe alternate candidates (e.g., LAN / IPv6) to upgrade path automatically.
+                            if probe_all_paths {
+                                for c in &candidates {
+                                    if c != addr {
+                                        let _ = send_udp_dual(&sock_v4, sock_v6.as_ref(), &ping_bytes, *c);
+                                    }
+                                }
+                            }
                         }
                         ActiveRoute::Relay { via_peer_id } => {
-                            // Keep probing direct candidates quietly so we snap back once punch succeeds.
+                            // Aggressively probe direct candidates to recover direct P2P ASAP.
                             for c in &candidates {
-                                let _ = sock.send_to(&ping_bytes, c);
+                                let _ = send_udp_dual(&sock_v4, sock_v6.as_ref(), &ping_bytes, *c);
                             }
-                            if let Some(relay_addr) =
-                                peers.get(via_peer_id).and_then(|r| r.active_addr)
+                            if let Some((relay_addr, _, _)) =
+                                peers.get(via_peer_id).and_then(|r| r.best_direct_path(now))
                             {
                                 let env = Frame {
                                     kind: FrameKind::Relay,
@@ -300,7 +402,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     payload: ping_bytes,
                                 }
                                 .encode();
-                                if sock.send_to(&env, relay_addr).is_ok() {
+                                if send_udp_dual(&sock_v4, sock_v6.as_ref(), &env, relay_addr) {
                                     if let Some(r) = peers.get_mut(via_peer_id) {
                                         r.stats.record_tx(env.len());
                                     }
@@ -309,38 +411,65 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                         }
                         ActiveRoute::Probing => {
                             for c in &candidates {
-                                if sock.send_to(&ping_bytes, c).is_ok() {
+                                if send_udp_dual(&sock_v4, sock_v6.as_ref(), &ping_bytes, *c) {
                                     if let Some(l) = peers.get_mut(pid) {
                                         l.stats.record_tx(ping_bytes.len());
                                     }
                                 }
                             }
-                            if let Some(addr) = active_addr {
-                                let _ = sock.send_to(&ping_bytes, addr);
-                            }
                         }
                     }
 
-                    // Emit live stats + path status snapshot to UI.
                     if let Some(link) = peers.get_mut(pid) {
                         link.stats.maybe_roll(now);
+                        let endpoint = link
+                            .best_direct_path(now)
+                            .map(|(a, _, _)| a.to_string());
                         emit(KernelEvent::PeerUpdate {
                             peer_id: pid.clone(),
                             mode: route_to_mode(&route),
                             rtt_ms: link.effective_rtt_ms(now),
-                            endpoint: link.active_addr.map(|a| a.to_string()),
+                            endpoint,
                             stats: link.stats.snapshot(),
                         });
                     }
                 }
             }
 
-            // 3. Receive & dispatch incoming UDP frames
-            while let Ok((n, from)) = sock.recv_from(&mut buf) {
-                let Some(frame) = Frame::decode(&buf[..n]) else {
-                    continue;
-                };
-                handle_incoming_frame(&sock, &mut peers, &self_peer_id, frame, n, from, false, &emit);
+            // Receive on IPv4 socket
+            while let Ok((n, from)) = sock_v4.recv_from(&mut buf) {
+                if let Some(frame) = Frame::decode(&buf[..n]) {
+                    handle_incoming_frame(
+                        &sock_v4,
+                        sock_v6.as_ref(),
+                        &mut peers,
+                        &self_peer_id,
+                        frame,
+                        n,
+                        from,
+                        false,
+                        &emit,
+                    );
+                }
+            }
+
+            // Receive on IPv6 socket (if available)
+            if let Some(ref s6) = sock_v6 {
+                while let Ok((n, from)) = s6.recv_from(&mut buf) {
+                    if let Some(frame) = Frame::decode(&buf[..n]) {
+                        handle_incoming_frame(
+                            &sock_v4,
+                            Some(s6),
+                            &mut peers,
+                            &self_peer_id,
+                            frame,
+                            n,
+                            from,
+                            false,
+                            &emit,
+                        );
+                    }
+                }
             }
         }
     });
@@ -350,7 +479,8 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
 
 #[allow(clippy::too_many_arguments)]
 fn send_frame(
-    sock: &UdpSocket,
+    sock_v4: &UdpSocket,
+    sock_v6: Option<&UdpSocket>,
     peers: &mut HashMap<String, PeerLink>,
     self_peer_id: &str,
     dst_peer_id: &str,
@@ -380,15 +510,17 @@ fn send_frame(
     .encode();
 
     match route {
-        ActiveRoute::Direct { addr } => {
-            if sock.send_to(&raw, addr).is_ok() {
+        ActiveRoute::Direct { addr, .. } => {
+            if send_udp_dual(sock_v4, sock_v6, &raw, addr) {
                 if let Some(l) = peers.get_mut(dst_peer_id) {
                     l.stats.record_tx(raw.len());
                 }
             }
         }
         ActiveRoute::Relay { via_peer_id } => {
-            let Some(relay_addr) = peers.get(&via_peer_id).and_then(|r| r.active_addr) else {
+            let Some((relay_addr, _, _)) =
+                peers.get(&via_peer_id).and_then(|r| r.best_direct_path(now))
+            else {
                 return;
             };
             let env = Frame {
@@ -401,7 +533,7 @@ fn send_frame(
                 payload: raw,
             }
             .encode();
-            if sock.send_to(&env, relay_addr).is_ok() {
+            if send_udp_dual(sock_v4, sock_v6, &env, relay_addr) {
                 if let Some(r) = peers.get_mut(&via_peer_id) {
                     r.stats.record_tx(env.len());
                 }
@@ -413,7 +545,8 @@ fn send_frame(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_incoming_frame(
-    sock: &UdpSocket,
+    sock_v4: &UdpSocket,
+    sock_v6: Option<&UdpSocket>,
     peers: &mut HashMap<String, PeerLink>,
     self_peer_id: &str,
     frame: Frame,
@@ -424,12 +557,13 @@ fn handle_incoming_frame(
 ) {
     let now = Instant::now();
 
-    // Relay envelope: forward blindly if meant for another peer, otherwise unwrap locally.
     if frame.kind == FrameKind::Relay {
         if frame.dst != self_peer_id {
-            if let Some(dst_addr) = peers.get(&frame.dst).and_then(|p| p.active_addr) {
+            if let Some((dst_addr, _, _)) =
+                peers.get(&frame.dst).and_then(|p| p.best_direct_path(now))
+            {
                 let bytes = frame.encode();
-                if sock.send_to(&bytes, dst_addr).is_ok() {
+                if send_udp_dual(sock_v4, sock_v6, &bytes, dst_addr) {
                     if let Some(src_link) = peers.get_mut(&frame.src) {
                         src_link.stats.record_relay_fwd(bytes.len());
                     }
@@ -438,7 +572,7 @@ fn handle_incoming_frame(
             return;
         }
         if let Some(inner) = Frame::decode(&frame.payload) {
-            handle_incoming_frame(sock, peers, self_peer_id, inner, raw_len, from, true, emit);
+            handle_incoming_frame(sock_v4, sock_v6, peers, self_peer_id, inner, raw_len, from, true, emit);
         }
         return;
     }
@@ -446,10 +580,7 @@ fn handle_incoming_frame(
     if let Some(link) = peers.get_mut(&frame.src) {
         link.stats.record_rx(raw_len);
         if !via_relay {
-            if !link.candidates.contains(&from) {
-                link.candidates.push(from);
-            }
-            link.active_addr = Some(from);
+            link.add_candidate(from);
         }
     } else {
         return;
@@ -479,9 +610,9 @@ fn handle_incoming_frame(
                     payload: pong,
                 }
                 .encode();
-                let _ = sock.send_to(&env, from);
+                let _ = send_udp_dual(sock_v4, sock_v6, &env, from);
             } else {
-                let _ = sock.send_to(&pong, from);
+                let _ = send_udp_dual(sock_v4, sock_v6, &pong, from);
             }
         }
         FrameKind::Pong => {
@@ -495,20 +626,17 @@ fn handle_incoming_frame(
                     link.relay_rtt_ms = Some(ms);
                 }
             } else {
-                link.last_direct_pong = Some(now);
-                link.active_addr = Some(from);
-                if let Some(ms) = rtt {
-                    link.direct_rtt_ms = Some(ms);
-                }
+                link.record_direct_pong(from, rtt, now);
             }
 
             let route = select_route(peers, &frame.src, now);
             if let Some(l) = peers.get(&frame.src) {
+                let endpoint = l.best_direct_path(now).map(|(a, _, _)| a.to_string());
                 emit(KernelEvent::PeerUpdate {
                     peer_id: frame.src,
                     mode: route_to_mode(&route),
                     rtt_ms: l.effective_rtt_ms(now),
-                    endpoint: l.active_addr.map(|a| a.to_string()),
+                    endpoint,
                     stats: l.stats.snapshot(),
                 });
             }

@@ -5,7 +5,7 @@ use eframe::egui;
 use crate::{
     config::LocalConfig,
     direct::{self, DirectInvite},
-    kernel::{self, KernelCmd, KernelEvent, KernelHandle, LinkMode, TransferSnapshot},
+    kernel::{self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, TransferSnapshot},
     signal::{self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
 };
 
@@ -508,7 +508,7 @@ impl OneTableApp {
                             .map(|s| s.mode != LinkMode::Probing)
                             .unwrap_or(false);
                         let alive = mode != LinkMode::Probing;
-                        let is_relay = matches!(mode, LinkMode::Relay { .. });
+                        let mode_copy = mode.clone();
                         room.peer_status.insert(
                             peer_id.clone(),
                             PeerLinkStatus {
@@ -526,7 +526,13 @@ impl OneTableApp {
                                 .map(|p| p.identity.display_name.as_str())
                                 .unwrap_or("成员");
                             self.status_is_error = false;
-                            let kind = if is_relay { "已中继连接" } else { "已直连" };
+                            let kind = match mode_copy {
+                                LinkMode::Direct { channel: ChannelKind::Lan } => "已连接（局域网）",
+                                LinkMode::Direct { channel: ChannelKind::Ipv6 } => "已连接（IPv6）",
+                                LinkMode::Direct { channel: ChannelKind::P2p } => "已连接（P2P）",
+                                LinkMode::Relay { .. } => "已中继连接",
+                                LinkMode::Probing => "连接中",
+                            };
                             self.status_text = match rtt_ms {
                                 Some(ms) => format!("{kind} {name}（{ms} ms）"),
                                 None => format!("{kind} {name}"),
@@ -536,6 +542,13 @@ impl OneTableApp {
                             self.status_text = "连接中断，重连中…".to_string();
                         }
                     }
+                }
+                KernelEvent::NeedReconnectRefresh { .. } => {
+                    if let Some(p2p) = &self.p2p {
+                        let _ = p2p.cmd_tx.send(KernelCmd::RefreshCandidates);
+                    }
+                    self.status_is_error = false;
+                    self.status_text = "检测到通道中断，正在刷新地址重连…".to_string();
                 }
                 KernelEvent::DataReceived { .. } => {}
             }
@@ -1043,16 +1056,28 @@ impl OneTableApp {
                         let (rtt_label, rtt_color, rtt_tip) = if *is_me {
                             ("本机".to_string(), egui::Color32::GRAY, None)
                         } else if let Some(s) = pstat {
-                            let tip = format!(
-                                "{}\n↑ {}  ↓ {}\n累计 ↑ {}  ↓ {}",
-                                s.endpoint.as_deref().unwrap_or("—"),
-                                kernel::format_rate(s.stats.tx_bps),
-                                kernel::format_rate(s.stats.rx_bps),
-                                kernel::format_bytes(s.stats.tx_total),
-                                kernel::format_bytes(s.stats.rx_total),
-                            );
+                            let tip = if s.stats.relay_forwarded_total > 0 {
+                                format!(
+                                    "{}\n↑ {}  ↓ {}\n累计 ↑ {}  ↓ {}\n转发 {}",
+                                    s.endpoint.as_deref().unwrap_or("—"),
+                                    kernel::format_rate(s.stats.tx_bps),
+                                    kernel::format_rate(s.stats.rx_bps),
+                                    kernel::format_bytes(s.stats.tx_total),
+                                    kernel::format_bytes(s.stats.rx_total),
+                                    kernel::format_bytes(s.stats.relay_forwarded_total),
+                                )
+                            } else {
+                                format!(
+                                    "{}\n↑ {}  ↓ {}\n累计 ↑ {}  ↓ {}",
+                                    s.endpoint.as_deref().unwrap_or("—"),
+                                    kernel::format_rate(s.stats.tx_bps),
+                                    kernel::format_rate(s.stats.rx_bps),
+                                    kernel::format_bytes(s.stats.tx_total),
+                                    kernel::format_bytes(s.stats.rx_total),
+                                )
+                            };
                             match (&s.mode, s.rtt_ms) {
-                                (LinkMode::Direct, Some(ms)) => {
+                                (LinkMode::Direct { channel }, Some(ms)) => {
                                     let color = if ms < 30 {
                                         egui::Color32::from_rgb(22, 163, 74)
                                     } else if ms < 80 {
@@ -1060,7 +1085,12 @@ impl OneTableApp {
                                     } else {
                                         egui::Color32::from_rgb(220, 38, 38)
                                     };
-                                    (format!("直连 {ms} ms"), color, Some(tip))
+                                    let ch = match channel {
+                                        ChannelKind::Lan => "局域网",
+                                        ChannelKind::Ipv6 => "IPv6",
+                                        ChannelKind::P2p => "P2P",
+                                    };
+                                    (format!("{ch} {ms} ms"), color, Some(tip))
                                 }
                                 (LinkMode::Relay { .. }, Some(ms)) => (
                                     format!("中继 {ms} ms"),
