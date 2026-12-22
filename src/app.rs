@@ -535,10 +535,6 @@ impl OneTableApp {
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(245, 245, 245))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgb(232, 232, 235),
-                    ))
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
@@ -569,10 +565,6 @@ impl OneTableApp {
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(240, 240, 240))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgb(232, 232, 235),
-                    ))
                     .inner_margin(egui::Margin::symmetric(12, 2)),
             )
             .show(ctx, |ui| {
@@ -598,15 +590,7 @@ impl OneTableApp {
                         .strong()
                         .color(egui::Color32::from_rgb(82, 82, 91)),
                 );
-                let rest = ui.available_width();
-                if rest > 4.0 {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(rest, 1.0), egui::Sense::hover());
-                    ui.painter().hline(
-                        rect.x_range(),
-                        rect.center().y,
-                        egui::Stroke::new(0.8_f32, egui::Color32::from_rgb(228, 228, 231)),
-                    );
-                }
+
             },
         );
     }
@@ -867,10 +851,6 @@ impl OneTableApp {
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(245, 245, 245))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgb(232, 232, 235),
-                    ))
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
@@ -894,10 +874,6 @@ impl OneTableApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(250, 250, 250))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgb(232, 232, 235),
-                        ))
                         .inner_margin(egui::Margin::symmetric(12, 3)),
                 )
                 .show(ctx, |ui| {
@@ -926,10 +902,6 @@ impl OneTableApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(250, 250, 250))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgb(232, 232, 235),
-                        ))
                         .inner_margin(egui::Margin::symmetric(12, 8)),
                 )
                 .show(ctx, |ui| {
@@ -991,10 +963,6 @@ impl OneTableApp {
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(250, 250, 250))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgb(232, 232, 235),
-                    ))
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
@@ -1051,14 +1019,10 @@ impl OneTableApp {
 
                         let row_resp = egui::Frame::NONE
                             .fill(if *is_me {
-                                egui::Color32::from_rgb(248, 250, 252)
+                                egui::Color32::from_rgb(242, 245, 248)
                             } else {
-                                egui::Color32::WHITE
+                                egui::Color32::from_rgb(247, 247, 248)
                             })
-                            .stroke(egui::Stroke::new(
-                                0.5_f32,
-                                egui::Color32::from_rgb(235, 235, 238),
-                            ))
                             .corner_radius(egui::CornerRadius::same(3))
                             .inner_margin(egui::Margin::symmetric(10, 6))
                             .show(ui, |ui| {
@@ -1255,6 +1219,8 @@ impl eframe::App for OneTableApp {
 fn apply_compact_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::light();
+    style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+    style.visuals.window_stroke = egui::Stroke::NONE;
     style.visuals.window_corner_radius = egui::CornerRadius::same(2);
     style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(3);
     style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(3);
