@@ -60,7 +60,7 @@ pub fn apply_input(msg: &ControlMsg) {
                     mi: MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (delta_y * 2.0).round() as i32 as u32,
+                        mouseData: delta_y.round() as i32 as u32,
                         dwFlags: MOUSEEVENTF_WHEEL,
                         time: 0,
                         dwExtraInfo: 0,

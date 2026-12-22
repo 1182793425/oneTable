@@ -53,6 +53,12 @@ pub enum KernelCmd {
         class: TrafficClass,
         payload: Vec<u8>,
     },
+    /// Send a burst of payloads (e.g. one video frame's chunks) back-to-back with minimal overhead.
+    SendDataBatch {
+        dst_peer_id: String,
+        class: TrafficClass,
+        payloads: Vec<Vec<u8>>,
+    },
     Stop,
 }
 
@@ -287,20 +293,59 @@ fn route_to_mode(route: &ActiveRoute) -> LinkMode {
     }
 }
 
+#[cfg(windows)]
+fn tune_udp_socket(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
+    let raw = sock.as_raw_socket() as usize;
+    let buf_size: i32 = 8 * 1024 * 1024; // 8 MB to eliminate LAN burst packet loss
+    unsafe {
+        setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            &buf_size as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+        setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_SNDBUF,
+            &buf_size as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn tune_udp_socket(_sock: &UdpSocket) {}
+
 pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> KernelHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<KernelCmd>();
     let (evt_tx, evt_rx) = mpsc::channel::<KernelEvent>();
 
     let emit = move |ev: KernelEvent| {
+        // Avoid spamming UI repaints on every single raw video chunk;
+        // the background remote decoder requests repaint once per completed frame.
+        let suppress_repaint = matches!(
+            &ev,
+            KernelEvent::DataReceived { payload, .. } if payload.first().copied() == Some(0x10)
+        );
         let _ = evt_tx.send(ev);
-        egui_ctx.request_repaint();
+        if !suppress_repaint {
+            egui_ctx.request_repaint();
+        }
     };
 
     thread::spawn(move || {
         let Ok(sock_v4) = UdpSocket::bind("0.0.0.0:0") else {
             return;
         };
+        tune_udp_socket(&sock_v4);
         let sock_v6 = UdpSocket::bind("[::]:0").ok();
+        if let Some(ref s6) = sock_v6 {
+            tune_udp_socket(s6);
+        }
 
         let _ = gather_candidates(&sock_v4, sock_v6.as_ref(), &|candidates, nat_kind| {
             emit(KernelEvent::LocalCandidates {
@@ -309,18 +354,36 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
             });
         });
 
-        let _ = sock_v4.set_read_timeout(Some(Duration::from_millis(25)));
+        let _ = sock_v4.set_read_timeout(Some(Duration::from_millis(1)));
         if let Some(ref s6) = sock_v6 {
-            let _ = s6.set_read_timeout(Some(Duration::from_millis(15)));
+            let _ = s6.set_nonblocking(true);
         }
 
         let mut peers: HashMap<String, PeerLink> = HashMap::new();
         let mut last_tick = Instant::now() - Duration::from_secs(5);
         let mut tick_count: u64 = 0;
         let mut buf = vec![0u8; 65_535];
+        let mut rt_queue: Vec<KernelCmd> = Vec::new();
+        let mut stream_queue: Vec<KernelCmd> = Vec::new();
 
         loop {
+            // Drain commands and prioritize Realtime/Control (mouse/keyboard) ahead of video streams.
             while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    KernelCmd::Stop => return,
+                    KernelCmd::SendData { class, .. }
+                        if matches!(class, TrafficClass::Realtime | TrafficClass::Control) =>
+                    {
+                        rt_queue.push(cmd);
+                    }
+                    KernelCmd::SendData { .. } | KernelCmd::SendDataBatch { .. } => {
+                        stream_queue.push(cmd);
+                    }
+                    other => rt_queue.push(other),
+                }
+            }
+
+            for cmd in rt_queue.drain(..).chain(stream_queue.drain(..)) {
                 match cmd {
                     KernelCmd::UpdatePeer {
                         peer_id,
@@ -347,7 +410,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 nat_kind,
                             });
                         });
-                        let _ = sock_v4.set_read_timeout(Some(Duration::from_millis(25)));
+                        let _ = sock_v4.set_read_timeout(Some(Duration::from_millis(1)));
                     }
                     KernelCmd::SendData {
                         dst_peer_id,
@@ -365,6 +428,25 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                             0,
                             payload,
                         );
+                    }
+                    KernelCmd::SendDataBatch {
+                        dst_peer_id,
+                        class,
+                        payloads,
+                    } => {
+                        for payload in payloads {
+                            send_frame(
+                                &sock_v4,
+                                sock_v6.as_ref(),
+                                &mut peers,
+                                &self_peer_id,
+                                &dst_peer_id,
+                                FrameKind::Data,
+                                class,
+                                0,
+                                payload,
+                            );
+                        }
                     }
                     KernelCmd::Stop => return,
                 }

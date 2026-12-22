@@ -68,6 +68,8 @@ pub struct OneTableApp {
     allow_remote_control: bool,
     share_sender: Option<ShareSender>,
     remote_viewer: Option<RemoteViewer>,
+    /// Peers currently sharing their desktop (peer_id -> last activity timestamp).
+    peer_sharing: HashMap<String, std::time::Instant>,
 
     status_text: String,
     status_is_error: bool,
@@ -96,6 +98,7 @@ impl OneTableApp {
             allow_remote_control: false,
             share_sender: None,
             remote_viewer: None,
+            peer_sharing: HashMap::new(),
             status_text: "就绪".to_string(),
             status_is_error: false,
         }
@@ -322,6 +325,7 @@ impl OneTableApp {
     fn leave_room(&mut self, ctx: &egui::Context) {
         self.stop_sharing();
         self.remote_viewer = None;
+        self.peer_sharing.clear();
         if let Some(p2p) = self.p2p.take() {
             let _ = p2p.cmd_tx.send(KernelCmd::Stop);
         }
@@ -361,6 +365,25 @@ impl OneTableApp {
         );
     }
 
+    fn open_remote_viewer(&mut self, ctx: &egui::Context, peer_id: String) {
+        let peer_name = self
+            .active_room
+            .as_ref()
+            .and_then(|r| {
+                r.peers
+                    .iter()
+                    .find(|p| p.identity.peer_id == peer_id)
+                    .map(|p| p.identity.display_name.clone())
+            })
+            .unwrap_or_else(|| "对方".to_string());
+        self.remote_viewer = Some(RemoteViewer::new(
+            peer_id,
+            peer_name,
+            self.remote_cfg,
+            ctx.clone(),
+        ));
+    }
+
     fn render_remote_viewer(&mut self, ctx: &egui::Context) {
         let Some(viewer) = self.remote_viewer.as_mut() else {
             return;
@@ -369,105 +392,154 @@ impl OneTableApp {
         let peer_id = viewer.from_peer_id.clone();
         let mut close_viewer = false;
         let mut cfg_changed = false;
+        let mut toggle_fullscreen = false;
+        let mut pending_move: Option<(f32, f32)> = None;
         let mut pending_inputs: Vec<ControlMsg> = Vec::new();
         let mut cfg_copy = viewer.cfg;
         let mut ctrl_enabled = viewer.control_enabled;
-        let live_fps = viewer.live_fps;
-        let live_kbps = viewer.live_kbps;
-        let tex_id = viewer.texture.as_ref().map(|t| (t.id(), t.size()));
+        let is_fullscreen = viewer.fullscreen;
+        let mut live_fps = viewer.live_fps;
+        let mut live_kbps = viewer.live_kbps;
+        let mut live_decode_ms = viewer.live_decode_ms;
 
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("onetable_remote_viewer"),
             egui::ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size([960.0, 580.0])
+                .with_inner_size([1120.0, 670.0])
                 .with_min_inner_size([480.0, 320.0]),
             |vctx, _class| {
                 if vctx.input(|i| i.viewport().close_requested()) {
                     close_viewer = true;
                 }
+                // F11 toggles fullscreen cleanly
+                if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
+                    toggle_fullscreen = true;
+                }
 
-                egui::TopBottomPanel::top("rv_bar")
-                    .exact_height(34.0)
-                    .show_separator_line(false)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(245, 245, 245))
-                            .inner_margin(egui::Margin::symmetric(10, 4)),
-                    )
-                    .show(vctx, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            egui::ComboBox::from_id_salt("rv_res")
-                                .width(66.0)
-                                .selected_text(cfg_copy.resolution.label())
-                                .show_ui(ui, |ui| {
-                                    for r in ResolutionPreset::ALL {
-                                        if ui
-                                            .selectable_value(&mut cfg_copy.resolution, r, r.label())
-                                            .changed()
-                                        {
-                                            cfg_changed = true;
-                                        }
-                                    }
-                                });
+                // Upload newest background-decoded frame (zero UI blocking)
+                viewer.poll_decoded_frame(vctx);
+                live_fps = viewer.live_fps;
+                live_kbps = viewer.live_kbps;
+                live_decode_ms = viewer.live_decode_ms;
+                let tex_id = viewer.texture.as_ref().map(|t| (t.id(), t.size()));
 
-                            egui::ComboBox::from_id_salt("rv_fps")
-                                .width(66.0)
-                                .selected_text(format!("{} fps", cfg_copy.fps))
-                                .show_ui(ui, |ui| {
-                                    for f in RemoteConfig::FPS_OPTIONS {
-                                        if ui
-                                            .selectable_value(
-                                                &mut cfg_copy.fps,
-                                                f,
-                                                format!("{f} fps"),
-                                            )
-                                            .changed()
-                                        {
-                                            cfg_changed = true;
-                                        }
-                                    }
-                                });
+                let hover_top = is_fullscreen
+                    && vctx
+                        .input(|i| i.pointer.hover_pos())
+                        .map(|p| p.y < 46.0)
+                        .unwrap_or(false);
+                let mut bar_rect: Option<egui::Rect> = None;
 
-                            egui::ComboBox::from_id_salt("rv_br")
-                                .width(72.0)
-                                .selected_text(format!("{} Mbps", cfg_copy.bitrate_mbps))
-                                .show_ui(ui, |ui| {
-                                    for b in RemoteConfig::BITRATE_OPTIONS {
-                                        if ui
-                                            .selectable_value(
-                                                &mut cfg_copy.bitrate_mbps,
-                                                b,
-                                                format!("{b} Mbps"),
-                                            )
-                                            .changed()
-                                        {
-                                            cfg_changed = true;
-                                        }
-                                    }
-                                });
-
-                            ui.checkbox(&mut ctrl_enabled, "控制");
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("断开").clicked() {
-                                    close_viewer = true;
+                let render_controls = |ui: &mut egui::Ui,
+                                       cfg_copy: &mut RemoteConfig,
+                                       cfg_changed: &mut bool,
+                                       ctrl_enabled: &mut bool,
+                                       toggle_fullscreen: &mut bool,
+                                       close_viewer: &mut bool,
+                                       dark: bool| {
+                    let fg = if dark {
+                        egui::Color32::from_rgb(230, 232, 236)
+                    } else {
+                        egui::Color32::from_rgb(82, 82, 91)
+                    };
+                    egui::ComboBox::from_id_salt("rv_res")
+                        .width(62.0)
+                        .selected_text(cfg_copy.resolution.label())
+                        .show_ui(ui, |ui| {
+                            for r in ResolutionPreset::ALL {
+                                if ui
+                                    .selectable_value(&mut cfg_copy.resolution, r, r.label())
+                                    .changed()
+                                {
+                                    *cfg_changed = true;
                                 }
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{live_fps} fps · {:.1} Mbps",
-                                        live_kbps as f32 / 1000.0
-                                    ))
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(egui::Color32::from_rgb(82, 82, 91)),
+                            }
+                        });
+
+                    egui::ComboBox::from_id_salt("rv_fps")
+                        .width(68.0)
+                        .selected_text(format!("{} fps", cfg_copy.fps))
+                        .show_ui(ui, |ui| {
+                            for f in RemoteConfig::FPS_OPTIONS {
+                                if ui
+                                    .selectable_value(&mut cfg_copy.fps, f, format!("{f} fps"))
+                                    .changed()
+                                {
+                                    *cfg_changed = true;
+                                }
+                            }
+                        });
+
+                    egui::ComboBox::from_id_salt("rv_br")
+                        .width(74.0)
+                        .selected_text(format!("{} Mbps", cfg_copy.bitrate_mbps))
+                        .show_ui(ui, |ui| {
+                            for b in RemoteConfig::BITRATE_OPTIONS {
+                                if ui
+                                    .selectable_value(
+                                        &mut cfg_copy.bitrate_mbps,
+                                        b,
+                                        format!("{b} Mbps"),
+                                    )
+                                    .changed()
+                                {
+                                    *cfg_changed = true;
+                                }
+                            }
+                        });
+
+                    ui.checkbox(ctrl_enabled, egui::RichText::new("控制").color(fg));
+
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{live_fps} fps · {:.1} Mbps · {live_decode_ms}ms",
+                            live_kbps as f32 / 1000.0
+                        ))
+                        .size(11.5)
+                        .monospace()
+                        .color(fg),
+                    );
+
+                    if ui
+                        .small_button(if is_fullscreen { "退出全屏" } else { "全屏" })
+                        .on_hover_text("F11")
+                        .clicked()
+                    {
+                        *toggle_fullscreen = true;
+                    }
+                    if ui.small_button("断开").clicked() {
+                        *close_viewer = true;
+                    }
+                };
+
+                if !is_fullscreen {
+                    let resp = egui::TopBottomPanel::top("rv_bar")
+                        .exact_height(34.0)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(245, 245, 245))
+                                .inner_margin(egui::Margin::symmetric(10, 4)),
+                        )
+                        .show(vctx, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                render_controls(
+                                    ui,
+                                    &mut cfg_copy,
+                                    &mut cfg_changed,
+                                    &mut ctrl_enabled,
+                                    &mut toggle_fullscreen,
+                                    &mut close_viewer,
+                                    false,
                                 );
                             });
                         });
-                    });
+                    bar_rect = Some(resp.response.rect);
+                }
 
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(20, 20, 22)))
+                    .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                     .show(vctx, |ui| {
                         let Some((tid, tsize)) = tex_id else {
                             ui.centered_and_justified(|ui| {
@@ -487,7 +559,8 @@ impl OneTableApp {
                             egui::vec2(avail.x, avail.x / aspect)
                         };
 
-                        let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+                        let (rect, _resp) =
+                            ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
                         let img_rect = egui::Rect::from_center_size(rect.center(), draw_size);
                         ui.painter().image(
                             tid,
@@ -496,61 +569,109 @@ impl OneTableApp {
                             egui::Color32::WHITE,
                         );
 
+                        // Edge-reveal translucent HUD bar when in fullscreen
+                        if hover_top {
+                            let area_resp = egui::Area::new(egui::Id::new("rv_fs_hud"))
+                                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0))
+                                .order(egui::Order::Foreground)
+                                .show(vctx, |ui| {
+                                    egui::Frame::NONE
+                                        .fill(egui::Color32::from_rgba_unmultiplied(18, 18, 22, 215))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::symmetric(12, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                render_controls(
+                                                    ui,
+                                                    &mut cfg_copy,
+                                                    &mut cfg_changed,
+                                                    &mut ctrl_enabled,
+                                                    &mut toggle_fullscreen,
+                                                    &mut close_viewer,
+                                                    true,
+                                                );
+                                            });
+                                        });
+                                });
+                            bar_rect = Some(area_resp.response.rect);
+                        }
+
                         if ctrl_enabled {
-                            if let Some(pos) = vctx.input(|i| i.pointer.hover_pos()) {
-                                if img_rect.contains(pos) {
-                                    let nx = ((pos.x - img_rect.left()) / img_rect.width())
-                                        .clamp(0.0, 1.0);
-                                    let ny = ((pos.y - img_rect.top()) / img_rect.height())
-                                        .clamp(0.0, 1.0);
-                                    if vctx.input(|i| i.pointer.delta().length_sq() > 0.25) {
-                                        pending_inputs.push(ControlMsg::MouseMove { nx, ny });
+                            let pointer_pos = vctx.input(|i| i.pointer.hover_pos());
+                            let over_bar = match (pointer_pos, bar_rect) {
+                                (Some(p), Some(br)) => br.contains(p),
+                                _ => false,
+                            };
+
+                            if !over_bar {
+                                if let Some(pos) = pointer_pos {
+                                    if img_rect.contains(pos) {
+                                        let nx = ((pos.x - img_rect.left()) / img_rect.width())
+                                            .clamp(0.0, 1.0);
+                                        let ny = ((pos.y - img_rect.top()) / img_rect.height())
+                                            .clamp(0.0, 1.0);
+                                        if vctx.input(|i| i.pointer.delta().length_sq() > 0.01) {
+                                            pending_move = Some((nx, ny));
+                                        }
                                     }
-                                    if resp.hovered() {
-                                        let events = vctx.input(|i| i.events.clone());
-                                        for ev in events {
-                                            match ev {
-                                                egui::Event::PointerButton {
-                                                    button, pressed, ..
-                                                } => {
-                                                    let btn = match button {
-                                                        egui::PointerButton::Primary => 0,
-                                                        egui::PointerButton::Secondary => 1,
-                                                        egui::PointerButton::Middle => 2,
-                                                        _ => continue,
-                                                    };
-                                                    pending_inputs.push(ControlMsg::MouseButton {
-                                                        button: btn,
-                                                        down: pressed,
-                                                    });
-                                                }
-                                                egui::Event::MouseWheel { delta, .. } => {
-                                                    if delta.y.abs() > 0.0 {
-                                                        pending_inputs.push(
-                                                            ControlMsg::MouseWheel {
-                                                                delta_y: delta.y,
-                                                            },
-                                                        );
-                                                    }
-                                                }
-                                                egui::Event::Key { key, pressed, .. } => {
-                                                    if let Some(vk) =
-                                                        remote_ui::egui_key_to_vk(key)
-                                                    {
-                                                        pending_inputs.push(ControlMsg::Key {
-                                                            vk,
-                                                            down: pressed,
-                                                        });
-                                                    }
-                                                }
-                                                _ => {}
+                                }
+
+                                let events = vctx.input(|i| i.events.clone());
+                                for ev in events {
+                                    match ev {
+                                        egui::Event::PointerButton {
+                                            pos,
+                                            button,
+                                            pressed,
+                                            ..
+                                        } => {
+                                            if img_rect.contains(pos) {
+                                                let btn = match button {
+                                                    egui::PointerButton::Primary => 0,
+                                                    egui::PointerButton::Secondary => 1,
+                                                    egui::PointerButton::Middle => 2,
+                                                    _ => continue,
+                                                };
+                                                pending_inputs.push(ControlMsg::MouseButton {
+                                                    button: btn,
+                                                    down: pressed,
+                                                });
                                             }
                                         }
+                                        egui::Event::MouseWheel { unit, delta, .. } => {
+                                            if delta.y.abs() > 0.0 {
+                                                let wheel = match unit {
+                                                    egui::MouseWheelUnit::Line => delta.y * 120.0,
+                                                    egui::MouseWheelUnit::Point => delta.y * 2.5,
+                                                    egui::MouseWheelUnit::Page => delta.y * 360.0,
+                                                };
+                                                pending_inputs
+                                                    .push(ControlMsg::MouseWheel { delta_y: wheel });
+                                            }
+                                        }
+                                        egui::Event::Key { key, pressed, .. } => {
+                                            if key == egui::Key::F11 {
+                                                continue;
+                                            }
+                                            if let Some(vk) = remote_ui::egui_key_to_vk(key) {
+                                                pending_inputs.push(ControlMsg::Key {
+                                                    vk,
+                                                    down: pressed,
+                                                });
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
                         }
                     });
+
+                if toggle_fullscreen {
+                    let next_fs = !is_fullscreen;
+                    viewer.fullscreen = next_fs;
+                    vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next_fs));
+                }
             },
         );
 
@@ -559,6 +680,9 @@ impl OneTableApp {
         if let Some(p2p) = &self.p2p {
             if cfg_changed {
                 remote_ui::send_control(&p2p.cmd_tx, &peer_id, &ControlMsg::SetConfig(cfg_copy));
+            }
+            if let Some((nx, ny)) = pending_move {
+                remote_ui::send_control(&p2p.cmd_tx, &peer_id, &ControlMsg::MouseMove { nx, ny });
             }
             for msg in pending_inputs {
                 remote_ui::send_control(&p2p.cmd_tx, &peer_id, &msg);
@@ -645,6 +769,7 @@ impl OneTableApp {
                     }
                 }
                 SignalEvent::PeerLeft(peer_id) => {
+                    self.peer_sharing.remove(&peer_id);
                     if let Some(p2p) = &self.p2p {
                         let _ = p2p.cmd_tx.send(KernelCmd::RemovePeer(peer_id.clone()));
                     }
@@ -816,27 +941,17 @@ impl OneTableApp {
                     ..
                 } => {
                     if payload.first().copied() == Some(PKT_FRAME_CHUNK) {
-                        if self.remote_viewer.as_ref().map(|v| v.from_peer_id.as_str())
-                            != Some(from_peer_id.as_str())
-                        {
-                            let peer_name = self
-                                .active_room
-                                .as_ref()
-                                .and_then(|r| {
-                                    r.peers
-                                        .iter()
-                                        .find(|p| p.identity.peer_id == from_peer_id)
-                                        .map(|p| p.identity.display_name.clone())
-                                })
-                                .unwrap_or_else(|| "对方".to_string());
-                            self.remote_viewer = Some(RemoteViewer::new(
-                                from_peer_id.clone(),
-                                peer_name,
-                                self.remote_cfg,
-                            ));
+                        // Mark peer as actively sharing; NEVER auto-popup the viewer window!
+                        let first_seen = !self.peer_sharing.contains_key(&from_peer_id);
+                        self.peer_sharing
+                            .insert(from_peer_id.clone(), std::time::Instant::now());
+                        if first_seen {
+                            ctx.request_repaint();
                         }
                         if let Some(viewer) = &mut self.remote_viewer {
-                            viewer.push_chunk(ctx, &payload);
+                            if viewer.from_peer_id == from_peer_id {
+                                viewer.push_chunk(&payload);
+                            }
                         }
                     } else if payload.first().copied() == Some(PKT_CONTROL_JSON) {
                         if let Some(msg) = remote::decode_control(&payload) {
@@ -854,7 +969,24 @@ impl OneTableApp {
                                         next_cfg.bitrate_mbps
                                     );
                                 }
+                                ControlMsg::StartShare => {
+                                    self.peer_sharing
+                                        .insert(from_peer_id.clone(), std::time::Instant::now());
+                                    let name = self
+                                        .active_room
+                                        .as_ref()
+                                        .and_then(|r| {
+                                            r.peers
+                                                .iter()
+                                                .find(|p| p.identity.peer_id == from_peer_id)
+                                                .map(|p| p.identity.display_name.as_str())
+                                        })
+                                        .unwrap_or("对方");
+                                    self.status_is_error = false;
+                                    self.status_text = format!("{name} 正在共享桌面，点击图标观看");
+                                }
                                 ControlMsg::StopShare => {
+                                    self.peer_sharing.remove(&from_peer_id);
                                     if self.remote_viewer.as_ref().map(|v| v.from_peer_id.as_str())
                                         == Some(from_peer_id.as_str())
                                     {
@@ -1223,6 +1355,13 @@ impl OneTableApp {
         let mut add_direct_clicked = false;
         let mut set_relay_cmd: Option<Option<String>> = None;
         let mut share_to_peer: Option<String> = None;
+        let mut watch_peer: Option<String> = None;
+
+        // Expire stale peer-sharing indicators after 4s without packets
+        let now = std::time::Instant::now();
+        self.peer_sharing
+            .retain(|_, ts| now.duration_since(*ts) < std::time::Duration::from_secs(4));
+        let sharing_ids: Vec<String> = self.peer_sharing.keys().cloned().collect();
 
         // Top bar
         egui::TopBottomPanel::top("room_top_bar")
@@ -1526,6 +1665,44 @@ impl OneTableApp {
                                                 .color(egui::Color32::from_rgb(15, 118, 110)),
                                             );
                                         }
+                                        let peer_is_sharing =
+                                            !*is_me && sharing_ids.iter().any(|id| id == pid);
+                                        if peer_is_sharing {
+                                            let badge_resp = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("   观看")
+                                                            .size(11.0)
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(egui::Color32::from_rgb(22, 163, 74))
+                                                    .corner_radius(egui::CornerRadius::same(3))
+                                                    .min_size(egui::vec2(54.0, 18.0)),
+                                                )
+                                                .on_hover_text("对方正在共享桌面，点击进入观看");
+                                            let br = badge_resp.rect;
+                                            let icon_rect = egui::Rect::from_center_size(
+                                                egui::pos2(br.left() + 11.0, br.center().y - 1.0),
+                                                egui::vec2(9.0, 6.5),
+                                            );
+                                            let stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+                                            ui.painter().rect_stroke(
+                                                icon_rect,
+                                                1.0,
+                                                stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    egui::pos2(icon_rect.center().x - 2.5, icon_rect.bottom() + 2.0),
+                                                    egui::pos2(icon_rect.center().x + 2.5, icon_rect.bottom() + 2.0),
+                                                ],
+                                                stroke,
+                                            );
+                                            if badge_resp.clicked() {
+                                                watch_peer = Some(pid.clone());
+                                            }
+                                        }
 
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1560,6 +1737,12 @@ impl OneTableApp {
                             .interact(egui::Sense::click());
                         if !*is_me {
                             row_resp.context_menu(|ui| {
+                                if sharing_ids.iter().any(|id| id == pid)
+                                    && ui.button("观看对方桌面").clicked()
+                                {
+                                    watch_peer = Some(pid.clone());
+                                    ui.close_menu();
+                                }
                                 if ui.button("共享屏幕给他").clicked() {
                                     share_to_peer = Some(pid.clone());
                                     ui.close_menu();
@@ -1597,6 +1780,9 @@ impl OneTableApp {
         }
         if let Some(target) = share_to_peer {
             self.start_sharing_to(target);
+        }
+        if let Some(target) = watch_peer {
+            self.open_remote_viewer(ctx, target);
         }
         if let Some(target) = set_relay_cmd {
             if let Some(handle) = &self.signal {

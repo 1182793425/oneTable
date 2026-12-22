@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const CHUNK_PAYLOAD_SIZE: usize = 1150;
+pub const CHUNK_PAYLOAD_SIZE: usize = 1360;
 
 /// Packet discriminator inside `KernelEvent::DataReceived` payloads for remote control.
 pub const PKT_FRAME_CHUNK: u8 = 0x10;
@@ -52,30 +52,32 @@ pub struct RemoteConfig {
 impl Default for RemoteConfig {
     fn default() -> Self {
         Self {
-            resolution: ResolutionPreset::P720,
-            fps: 24,
-            bitrate_mbps: 6,
+            resolution: ResolutionPreset::P1080,
+            fps: 60,
+            bitrate_mbps: 30,
         }
     }
 }
 
 impl RemoteConfig {
-    pub const FPS_OPTIONS: [u32; 5] = [10, 15, 24, 30, 60];
-    pub const BITRATE_OPTIONS: [u32; 5] = [2, 4, 6, 12, 20];
+    pub const FPS_OPTIONS: [u32; 5] = [15, 30, 60, 90, 120];
+    pub const BITRATE_OPTIONS: [u32; 6] = [4, 8, 16, 30, 50, 80];
 
-    /// Maps target bitrate (Mbps) & FPS into a sensible JPEG quality (20..=85).
+    /// Maps target bitrate (Mbps) & FPS into a crisp JPEG quality (35..=92).
     pub fn jpeg_quality(&self) -> u8 {
         let bytes_per_frame = (self.bitrate_mbps as f32 * 125_000.0) / self.fps.max(1) as f32;
-        if bytes_per_frame >= 80_000.0 {
-            82
-        } else if bytes_per_frame >= 45_000.0 {
-            70
-        } else if bytes_per_frame >= 28_000.0 {
-            58
-        } else if bytes_per_frame >= 16_000.0 {
-            46
+        if bytes_per_frame >= 140_000.0 {
+            92
+        } else if bytes_per_frame >= 90_000.0 {
+            85
+        } else if bytes_per_frame >= 55_000.0 {
+            76
+        } else if bytes_per_frame >= 32_000.0 {
+            64
+        } else if bytes_per_frame >= 18_000.0 {
+            50
         } else {
-            35
+            38
         }
     }
 }
@@ -84,6 +86,7 @@ impl RemoteConfig {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlMsg {
     SetConfig(RemoteConfig),
+    StartShare,
     StopShare,
     MouseMove { nx: f32, ny: f32 },
     MouseButton { button: u8, down: bool }, // 0=left, 1=right, 2=middle
@@ -172,7 +175,7 @@ impl FrameReassembler {
             let done = self.pending.remove(&frame_id)?;
             self.latest_done_id = frame_id;
             self.pending.retain(|id, _| *id > frame_id);
-            let mut full = Vec::new();
+            let mut full = Vec::with_capacity(done.total * CHUNK_PAYLOAD_SIZE);
             for c in done.chunks.into_iter().flatten() {
                 full.extend_from_slice(&c);
             }
