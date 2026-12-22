@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 use url::Url;
 
+use crate::p2p::CandidateAddr;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerIdentity {
     pub peer_id: String,
@@ -29,6 +31,8 @@ pub struct NetworkHint {
 pub struct BootstrapPeer {
     pub identity: PeerIdentity,
     #[serde(default)]
+    pub candidates: Vec<CandidateAddr>,
+    #[serde(default)]
     pub network: NetworkHint,
 }
 
@@ -47,6 +51,7 @@ pub struct RoomSummary {
 pub enum SignalCmd {
     LeaveAndClose,
     SetManualRelay(Option<String>),
+    UpdateCandidates(Vec<CandidateAddr>),
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +70,10 @@ pub enum SignalEvent {
     },
     PeerJoined(BootstrapPeer),
     PeerLeft(String),
+    PeerCandidatesUpdated {
+        peer_id: String,
+        candidates: Vec<CandidateAddr>,
+    },
     RelayChanged {
         relay_peer_id: Option<String>,
         manual: bool,
@@ -187,6 +196,19 @@ pub fn connect_and_enter(
                         });
                         let _ = socket.send(Message::Text(msg.to_string().into()));
                     }
+                    SignalCmd::UpdateCandidates(candidates) => {
+                        let has_ipv6 = candidates.iter().any(|c| c.kind == "ipv6");
+                        let msg = serde_json::json!({
+                            "type": "update_candidates",
+                            "candidates": candidates,
+                            "network": {
+                                "nat_type": "unknown",
+                                "has_ipv6": has_ipv6,
+                                "allow_relay": true,
+                            },
+                        });
+                        let _ = socket.send(Message::Text(msg.to_string().into()));
+                    }
                 }
             }
 
@@ -253,6 +275,17 @@ fn handle_server_json(val: serde_json::Value, emit: &impl Fn(SignalEvent)) {
         "peer_left" => {
             if let Some(pid) = val.get("peer_id").and_then(|v| v.as_str()) {
                 emit(SignalEvent::PeerLeft(pid.to_string()));
+            }
+        }
+        "peer_candidates_updated" => {
+            if let (Some(pid), Ok(candidates)) = (
+                val.get("peer_id").and_then(|v| v.as_str()),
+                serde_json::from_value::<Vec<CandidateAddr>>(val["candidates"].clone()),
+            ) {
+                emit(SignalEvent::PeerCandidatesUpdated {
+                    peer_id: pid.to_string(),
+                    candidates,
+                });
             }
         }
         "relay_changed" => {

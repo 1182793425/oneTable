@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod p2p;
 mod signal;
 
 use eframe::egui;

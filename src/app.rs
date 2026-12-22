@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use eframe::egui;
 
 use crate::{
     config::LocalConfig,
+    p2p::{self, P2pCmd, P2pEvent, P2pHandle},
     signal::{self, BootstrapPeer, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
 };
 
@@ -19,11 +22,18 @@ enum Page {
     DirectRoom { is_host: bool },
 }
 
+struct PeerLinkStatus {
+    rtt_ms: Option<u32>,
+    direct_addr: Option<String>,
+    alive: bool,
+}
+
 struct ActiveRoom {
     summary: RoomSummary,
     self_peer: BootstrapPeer,
     peers: Vec<BootstrapPeer>,
     relay_manual: bool,
+    peer_status: HashMap<String, PeerLinkStatus>,
 }
 
 pub struct OneTableApp {
@@ -41,8 +51,9 @@ pub struct OneTableApp {
     // Direct mode (no server)
     direct_link_input: String,
 
-    // Live signaling state
+    // Live signaling & P2P heartbeat state
     signal: Option<SignalHandle>,
+    p2p: Option<P2pHandle>,
     active_room: Option<ActiveRoom>,
     connecting: bool,
 
@@ -66,6 +77,7 @@ impl OneTableApp {
             join_room_id: String::new(),
             direct_link_input: String::new(),
             signal: None,
+            p2p: None,
             active_room: None,
             connecting: false,
             status_text: "就绪".to_string(),
@@ -144,6 +156,9 @@ impl OneTableApp {
     }
 
     fn leave_room(&mut self, ctx: &egui::Context) {
+        if let Some(p2p) = self.p2p.take() {
+            let _ = p2p.cmd_tx.send(P2pCmd::Stop);
+        }
         if let Some(handle) = self.signal.take() {
             let _ = handle.cmd_tx.send(SignalCmd::LeaveAndClose);
         }
@@ -177,17 +192,45 @@ impl OneTableApp {
                 } => {
                     self.connecting = false;
                     self.status_is_error = false;
-                    self.status_text = format!("已加入房间 {}（{} 人）", room.id, peers.len() + 1);
+                    self.status_text = format!("心跳保持中 · 房间 {}（{} 人）", room.id, peers.len() + 1);
+
+                    // Start lightweight UDP P2P heartbeat engine ONLY (all features remain OFF).
+                    if let Some(old_p2p) = self.p2p.take() {
+                        let _ = old_p2p.cmd_tx.send(P2pCmd::Stop);
+                    }
+                    let p2p_handle = p2p::start_heartbeat_engine(
+                        self_peer.identity.peer_id.clone(),
+                        ctx.clone(),
+                    );
+                    for p in &peers {
+                        if !p.candidates.is_empty() {
+                            let _ = p2p_handle.cmd_tx.send(P2pCmd::UpdatePeer {
+                                peer_id: p.identity.peer_id.clone(),
+                                candidates: p.candidates.clone(),
+                            });
+                        }
+                    }
+                    self.p2p = Some(p2p_handle);
+
                     self.active_room = Some(ActiveRoom {
                         summary: room,
                         self_peer,
                         peers,
                         relay_manual: false,
+                        peer_status: HashMap::new(),
                     });
                     self.page = Page::InRoom;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 460.0)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 460.0)));
                 }
                 SignalEvent::PeerJoined(peer) => {
+                    if let Some(p2p) = &self.p2p {
+                        if !peer.candidates.is_empty() {
+                            let _ = p2p.cmd_tx.send(P2pCmd::UpdatePeer {
+                                peer_id: peer.identity.peer_id.clone(),
+                                candidates: peer.candidates.clone(),
+                            });
+                        }
+                    }
                     if let Some(room) = &mut self.active_room {
                         room.peers.retain(|p| p.identity.peer_id != peer.identity.peer_id);
                         let name = peer.identity.display_name.clone();
@@ -198,11 +241,31 @@ impl OneTableApp {
                     }
                 }
                 SignalEvent::PeerLeft(peer_id) => {
+                    if let Some(p2p) = &self.p2p {
+                        let _ = p2p.cmd_tx.send(P2pCmd::RemovePeer(peer_id.clone()));
+                    }
                     if let Some(room) = &mut self.active_room {
                         room.peers.retain(|p| p.identity.peer_id != peer_id);
+                        room.peer_status.remove(&peer_id);
                         room.summary.member_count = room.peers.len() + 1;
                         self.status_is_error = false;
                         self.status_text = "有成员离开房间".to_string();
+                    }
+                }
+                SignalEvent::PeerCandidatesUpdated {
+                    peer_id,
+                    candidates,
+                } => {
+                    if let Some(p2p) = &self.p2p {
+                        let _ = p2p.cmd_tx.send(P2pCmd::UpdatePeer {
+                            peer_id: peer_id.clone(),
+                            candidates: candidates.clone(),
+                        });
+                    }
+                    if let Some(room) = &mut self.active_room {
+                        if let Some(p) = room.peers.iter_mut().find(|p| p.identity.peer_id == peer_id) {
+                            p.candidates = candidates;
+                        }
                     }
                 }
                 SignalEvent::RelayChanged {
@@ -215,6 +278,9 @@ impl OneTableApp {
                     }
                 }
                 SignalEvent::Kicked(reason) => {
+                    if let Some(p2p) = self.p2p.take() {
+                        let _ = p2p.cmd_tx.send(P2pCmd::Stop);
+                    }
                     self.signal = None;
                     self.active_room = None;
                     self.connecting = false;
@@ -229,6 +295,9 @@ impl OneTableApp {
                     self.status_text = msg;
                 }
                 SignalEvent::Disconnected(reason) => {
+                    if let Some(p2p) = self.p2p.take() {
+                        let _ = p2p.cmd_tx.send(P2pCmd::Stop);
+                    }
                     self.signal = None;
                     self.connecting = false;
                     if self.active_room.is_some() {
@@ -238,6 +307,40 @@ impl OneTableApp {
                     }
                     if !self.status_is_error {
                         self.status_text = reason;
+                    }
+                }
+            }
+        }
+
+        // Poll local P2P UDP heartbeat events
+        let mut p2p_events = Vec::new();
+        if let Some(p2p) = &self.p2p {
+            while let Ok(ev) = p2p.evt_rx.try_recv() {
+                p2p_events.push(ev);
+            }
+        }
+        for ev in p2p_events {
+            match ev {
+                P2pEvent::LocalCandidates(cands) => {
+                    if let Some(sig) = &self.signal {
+                        let _ = sig.cmd_tx.send(SignalCmd::UpdateCandidates(cands));
+                    }
+                }
+                P2pEvent::PeerStatus {
+                    peer_id,
+                    rtt_ms,
+                    direct_addr,
+                    alive,
+                } => {
+                    if let Some(room) = &mut self.active_room {
+                        room.peer_status.insert(
+                            peer_id,
+                            PeerLinkStatus {
+                                rtt_ms,
+                                direct_addr,
+                                alive,
+                            },
+                        );
                     }
                 }
             }
@@ -348,6 +451,7 @@ impl OneTableApp {
 
     fn render_home(&mut self, ctx: &egui::Context) {
         self.render_top_bar(ctx, "oneTable", false, true);
+
         self.render_status_bar(ctx);
 
         egui::CentralPanel::default()
@@ -476,6 +580,7 @@ impl OneTableApp {
             true,
             true,
         );
+
         self.render_status_bar(ctx);
 
         egui::CentralPanel::default()
@@ -582,6 +687,11 @@ impl OneTableApp {
         for p in &room.peers {
             all_members.push((p.clone(), false));
         }
+        let status_snapshot: HashMap<String, (Option<u32>, Option<String>, bool)> = room
+            .peer_status
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.rtt_ms, v.direct_addr.clone(), v.alive)))
+            .collect();
 
         let mut leave_clicked = false;
         let mut copy_clicked = false;
@@ -646,6 +756,26 @@ impl OneTableApp {
                 });
             });
 
+
+        // Feature strip: entering a room ONLY keeps P2P heartbeat alive; all features default OFF.
+        egui::TopBottomPanel::bottom("room_features_bar")
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(250, 250, 250))
+                    .stroke(egui::Stroke::new(
+                        0.5_f32,
+                        egui::Color32::from_rgb(228, 228, 231),
+                    ))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let _ = ui.add_enabled(false, egui::Button::new("虚拟局域网 · 关").small());
+                    let _ = ui.add_enabled(false, egui::Button::new("语音 · 关").small());
+                    let _ = ui.add_enabled(false, egui::Button::new("共享屏幕 · 关").small());
+                });
+            });
         self.render_status_bar(ctx);
 
         // Dense Radmin-style member list
@@ -669,6 +799,20 @@ impl OneTableApp {
                             .virtual_ip
                             .as_deref()
                             .unwrap_or("—");
+                        let pstat = status_snapshot.get(pid);
+                        let is_alive = *is_me || pstat.map(|s| s.2).unwrap_or(false);
+                        let rtt_label = if *is_me {
+                            "本机".to_string()
+                        } else if let Some((Some(ms), _, true)) = pstat {
+                            format!("直连 {ms}ms")
+                        } else {
+                            "探测中".to_string()
+                        };
+                        let dot_color = if is_alive {
+                            egui::Color32::from_rgb(22, 163, 74)
+                        } else {
+                            egui::Color32::from_rgb(217, 119, 6)
+                        };
 
                         egui::Frame::NONE
                             .fill(if *is_me {
@@ -691,11 +835,8 @@ impl OneTableApp {
                                             egui::vec2(7.0, 7.0),
                                             egui::Sense::hover(),
                                         );
-                                        ui.painter().circle_filled(
-                                            rect.center(),
-                                            3.5,
-                                            egui::Color32::from_rgb(22, 163, 74),
-                                        );
+                                        ui.painter().circle_filled(rect.center(), 3.5, dot_color);
+
                                         ui.label(
                                             egui::RichText::new(&peer.identity.display_name)
                                                 .strong()
@@ -740,6 +881,15 @@ impl OneTableApp {
                                                     }
                                                 }
                                                 ui.label(
+                                                    egui::RichText::new(&rtt_label)
+                                                        .size(11.0)
+                                                        .color(if is_alive && !*is_me {
+                                                            egui::Color32::from_rgb(15, 118, 110)
+                                                        } else {
+                                                            egui::Color32::GRAY
+                                                        }),
+                                                );
+                                                ui.label(
                                                     egui::RichText::new(vip)
                                                         .size(11.5)
                                                         .monospace()
@@ -781,6 +931,7 @@ impl OneTableApp {
             true,
             false,
         );
+
         self.render_status_bar(ctx);
 
         egui::CentralPanel::default()
@@ -820,6 +971,7 @@ impl OneTableApp {
 
     fn render_settings(&mut self, ctx: &egui::Context) {
         self.render_top_bar(ctx, "设置", true, false);
+
         self.render_status_bar(ctx);
 
         egui::CentralPanel::default()
