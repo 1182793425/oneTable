@@ -14,3 +14,10 @@ serde_json = "1"
 directories = "6"
 tungstenite = "0.24"
 url = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
