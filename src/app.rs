@@ -4,8 +4,9 @@ use eframe::egui;
 
 use crate::{
     config::LocalConfig,
+    direct::{self, DirectInvite},
     p2p::{self, P2pCmd, P2pEvent, P2pHandle},
-    signal::{self, BootstrapPeer, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
+    signal::{self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
 };
 
 const ROW_H: f32 = 28.0;
@@ -29,10 +30,12 @@ struct PeerLinkStatus {
 }
 
 struct ActiveRoom {
+    is_direct: bool,
     summary: RoomSummary,
     self_peer: BootstrapPeer,
     peers: Vec<BootstrapPeer>,
     relay_manual: bool,
+    my_direct_link: String,
     peer_status: HashMap<String, PeerLinkStatus>,
 }
 
@@ -155,6 +158,151 @@ impl OneTableApp {
         ));
     }
 
+    fn start_direct_room(&mut self, ctx: &egui::Context, initial_link: Option<String>) {
+        let Some(nick) = self.save_nickname() else {
+            return;
+        };
+
+        let remote_invite = if let Some(raw) = initial_link {
+            match direct::decode_link(&raw) {
+                Ok(inv) => Some(inv),
+                Err(e) => {
+                    self.status_is_error = true;
+                    self.status_text = e;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        // Tear down any previous room/engine.
+        if let Some(p2p) = self.p2p.take() {
+            let _ = p2p.cmd_tx.send(P2pCmd::Stop);
+        }
+        if let Some(sig) = self.signal.take() {
+            let _ = sig.cmd_tx.send(SignalCmd::LeaveAndClose);
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let my_id = format!("d-{:x}", nanos & 0xffff_ffff_ffff);
+        let p2p_handle = p2p::start_heartbeat_engine(my_id.clone(), ctx.clone());
+
+        let mut peers = Vec::new();
+        if let Some(inv) = remote_invite {
+            let _ = p2p_handle.cmd_tx.send(P2pCmd::UpdatePeer {
+                peer_id: inv.peer_id.clone(),
+                candidates: inv.candidates.clone(),
+            });
+            peers.push(BootstrapPeer {
+                identity: PeerIdentity {
+                    peer_id: inv.peer_id,
+                    display_name: inv.display_name,
+                    public_key: String::new(),
+                    virtual_ip: Some("10.88.0.2".to_string()),
+                },
+                candidates: inv.candidates,
+                network: Default::default(),
+            });
+        }
+
+        let my_vip = if peers.is_empty() {
+            "10.88.0.2"
+        } else {
+            "10.88.0.3"
+        };
+        let self_peer = BootstrapPeer {
+            identity: PeerIdentity {
+                peer_id: my_id.clone(),
+                display_name: nick.clone(),
+                public_key: String::new(),
+                virtual_ip: Some(my_vip.to_string()),
+            },
+            candidates: Vec::new(),
+            network: Default::default(),
+        };
+
+        let summary = RoomSummary {
+            id: "直连".to_string(),
+            name: "无服务器直连".to_string(),
+            has_password: false,
+            host_id: if peers.is_empty() {
+                my_id
+            } else {
+                peers[0].identity.peer_id.clone()
+            },
+            host_name: nick,
+            member_count: peers.len() + 1,
+            relay_peer_id: None,
+        };
+
+        self.p2p = Some(p2p_handle);
+        self.active_room = Some(ActiveRoom {
+            is_direct: true,
+            summary,
+            self_peer,
+            peers,
+            relay_manual: false,
+            my_direct_link: String::new(),
+            peer_status: HashMap::new(),
+        });
+        self.direct_link_input.clear();
+        self.page = Page::InRoom;
+        self.status_is_error = false;
+        self.status_text = "正在探测本机直连地址…".to_string();
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 480.0)));
+    }
+
+    fn add_direct_peer_from_input(&mut self) {
+        let raw = self.direct_link_input.trim().to_string();
+        if raw.is_empty() {
+            self.status_is_error = true;
+            self.status_text = "请粘贴对方直连链接".to_string();
+            return;
+        }
+        let inv = match direct::decode_link(&raw) {
+            Ok(i) => i,
+            Err(e) => {
+                self.status_is_error = true;
+                self.status_text = e;
+                return;
+            }
+        };
+        if let Some(p2p) = &self.p2p {
+            let _ = p2p.cmd_tx.send(P2pCmd::UpdatePeer {
+                peer_id: inv.peer_id.clone(),
+                candidates: inv.candidates.clone(),
+            });
+        }
+        if let Some(room) = &mut self.active_room {
+            if inv.peer_id == room.self_peer.identity.peer_id {
+                self.status_is_error = true;
+                self.status_text = "不能添加自己的链接".to_string();
+                return;
+            }
+            room.peers.retain(|p| p.identity.peer_id != inv.peer_id);
+            let next_ip = format!("10.88.0.{}", room.peers.len() + 3);
+            let name = inv.display_name.clone();
+            room.peers.push(BootstrapPeer {
+                identity: PeerIdentity {
+                    peer_id: inv.peer_id,
+                    display_name: inv.display_name,
+                    public_key: String::new(),
+                    virtual_ip: Some(next_ip),
+                },
+                candidates: inv.candidates,
+                network: Default::default(),
+            });
+            room.summary.member_count = room.peers.len() + 1;
+            self.direct_link_input.clear();
+            self.status_is_error = false;
+            self.status_text = format!("已添加 {name}，正在尝试直连…");
+        }
+    }
+
     fn leave_room(&mut self, ctx: &egui::Context) {
         if let Some(p2p) = self.p2p.take() {
             let _ = p2p.cmd_tx.send(P2pCmd::Stop);
@@ -213,10 +361,12 @@ impl OneTableApp {
                     self.p2p = Some(p2p_handle);
 
                     self.active_room = Some(ActiveRoom {
+                        is_direct: false,
                         summary: room,
                         self_peer,
                         peers,
                         relay_manual: false,
+                        my_direct_link: String::new(),
                         peer_status: HashMap::new(),
                     });
                     self.page = Page::InRoom;
@@ -323,7 +473,20 @@ impl OneTableApp {
             match ev {
                 P2pEvent::LocalCandidates(cands) => {
                     if let Some(sig) = &self.signal {
-                        let _ = sig.cmd_tx.send(SignalCmd::UpdateCandidates(cands));
+                        let _ = sig.cmd_tx.send(SignalCmd::UpdateCandidates(cands.clone()));
+                    }
+                    if let Some(room) = &mut self.active_room {
+                        room.self_peer.candidates = cands.clone();
+                        if room.is_direct {
+                            let inv = DirectInvite {
+                                peer_id: room.self_peer.identity.peer_id.clone(),
+                                display_name: room.self_peer.identity.display_name.clone(),
+                                candidates: cands,
+                            };
+                            room.my_direct_link = direct::encode_link(&inv);
+                            self.status_is_error = false;
+                            self.status_text = "直连链接已生成，可复制发给好友".to_string();
+                        }
                     }
                 }
                 P2pEvent::PeerStatus {
@@ -535,33 +698,31 @@ impl OneTableApp {
                             .add_sized([BTN_LEFT_W, ROW_H], egui::Button::new("生成链接"))
                             .clicked()
                         {
-                            if self.save_nickname().is_some() {
-                                self.page = Page::DirectRoom { is_host: true };
-                                self.status_text = "无服直连 · 生成链接".to_string();
-                            }
+                            self.start_direct_room(ctx, None);
                         }
 
                         let input_w = (total_w - BTN_LEFT_W - BTN_JOIN_W - gap * 2.0).max(80.0);
-                        Self::fixed_input(
+                        let resp = Self::fixed_input(
                             ui,
                             &mut self.direct_link_input,
                             input_w,
                             "onetable://...",
                             false,
                         );
+                        let enter_direct =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                        if ui
-                            .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
-                            .clicked()
+                        if enter_direct
+                            || ui
+                                .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
+                                .clicked()
                         {
-                            if self.save_nickname().is_some() {
-                                if self.direct_link_input.trim().is_empty() {
-                                    self.status_is_error = true;
-                                    self.status_text = "请粘贴直连链接".to_string();
-                                } else {
-                                    self.page = Page::DirectRoom { is_host: false };
-                                    self.status_text = "准备通过直连链接加入".to_string();
-                                }
+                            let raw = self.direct_link_input.trim().to_string();
+                            if raw.is_empty() {
+                                self.status_is_error = true;
+                                self.status_text = "请粘贴直连链接".to_string();
+                            } else {
+                                self.start_direct_room(ctx, Some(raw));
                             }
                         }
                     },
@@ -669,6 +830,8 @@ impl OneTableApp {
             return;
         };
 
+        let is_direct = room.is_direct;
+        let my_direct_link = room.my_direct_link.clone();
         let room_title = room.summary.name.clone();
         let room_id = room.summary.id.clone();
         let my_id = room.self_peer.identity.peer_id.clone();
@@ -695,6 +858,8 @@ impl OneTableApp {
 
         let mut leave_clicked = false;
         let mut copy_clicked = false;
+        let mut copy_direct_clicked = false;
+        let mut add_direct_clicked = false;
         let mut set_relay_cmd: Option<Option<String>> = None;
 
         // Top bar
@@ -723,38 +888,100 @@ impl OneTableApp {
                 });
             });
 
-        // Room ID + Virtual IP strip
-        egui::TopBottomPanel::top("room_info_bar")
-            .exact_height(30.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(250, 250, 250))
-                    .stroke(egui::Stroke::new(
-                        0.5_f32,
-                        egui::Color32::from_rgb(228, 228, 231),
-                    ))
-                    .inner_margin(egui::Margin::symmetric(12, 3)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("房间号 {room_id}"))
-                            .size(12.0)
-                            .monospace(),
-                    );
-                    if ui.add_sized([40.0, 20.0], egui::Button::new("复制")).clicked() {
-                        copy_clicked = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // Room ID + Virtual IP strip (or Direct link copy/paste strip)
+        if !is_direct {
+            egui::TopBottomPanel::top("room_info_bar")
+                .exact_height(30.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(250, 250, 250))
+                        .stroke(egui::Stroke::new(
+                            0.5_f32,
+                            egui::Color32::from_rgb(228, 228, 231),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(12, 3)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("本机 {my_ip}"))
+                            egui::RichText::new(format!("房间号 {room_id}"))
                                 .size(12.0)
-                                .monospace()
-                                .color(egui::Color32::from_rgb(82, 82, 91)),
+                                .monospace(),
                         );
+                        if ui.add_sized([40.0, 20.0], egui::Button::new("复制")).clicked() {
+                            copy_clicked = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("本机 {my_ip}"))
+                                    .size(12.0)
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(82, 82, 91)),
+                            );
+                        });
                     });
                 });
-            });
+        } else {
+            egui::TopBottomPanel::top("direct_info_bar")
+                .exact_height(66.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(250, 250, 250))
+                        .stroke(egui::Stroke::new(
+                            0.5_f32,
+                            egui::Color32::from_rgb(228, 228, 231),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                )
+                .show(ctx, |ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let total_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(total_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(egui::RichText::new("我的链接").size(11.5).color(egui::Color32::GRAY));
+                            let mut link_view = my_direct_link.clone();
+                            let w = (total_w - 54.0 - 46.0 - gap * 2.0).max(80.0);
+                            ui.add_sized(
+                                [w, 22.0],
+                                egui::TextEdit::singleline(&mut link_view)
+                                    .hint_text("探测中…")
+                                    .vertical_align(egui::Align::Center),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !my_direct_link.is_empty(),
+                                    egui::Button::new("复制").min_size(egui::vec2(46.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                copy_direct_clicked = true;
+                            }
+                        },
+                    );
+                    ui.add_space(4.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(total_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(egui::RichText::new("添加对方").size(11.5).color(egui::Color32::GRAY));
+                            let w = (total_w - 54.0 - 46.0 - gap * 2.0).max(80.0);
+                            let resp = ui.add_sized(
+                                [w, 22.0],
+                                egui::TextEdit::singleline(&mut self.direct_link_input)
+                                    .hint_text("粘贴对方链接…")
+                                    .vertical_align(egui::Align::Center),
+                            );
+                            if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                || ui.add_sized([46.0, 22.0], egui::Button::new("添加")).clicked()
+                            {
+                                add_direct_clicked = true;
+                            }
+                        },
+                    );
+                });
+        }
 
 
         // Feature strip: entering a room ONLY keeps P2P heartbeat alive; all features default OFF.
@@ -814,7 +1041,7 @@ impl OneTableApp {
                             egui::Color32::from_rgb(217, 119, 6)
                         };
 
-                        egui::Frame::NONE
+                        let row_resp = egui::Frame::NONE
                             .fill(if *is_me {
                                 egui::Color32::from_rgb(248, 250, 252)
                             } else {
@@ -871,15 +1098,7 @@ impl OneTableApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if is_host {
-                                                    if is_relay && relay_manual {
-                                                        if ui.small_button("取消中继").clicked() {
-                                                            set_relay_cmd = Some(None);
-                                                        }
-                                                    } else if ui.small_button("设为中继").clicked() {
-                                                        set_relay_cmd = Some(Some(pid.clone()));
-                                                    }
-                                                }
+
                                                 ui.label(
                                                     egui::RichText::new(&rtt_label)
                                                         .size(11.0)
@@ -899,7 +1118,22 @@ impl OneTableApp {
                                         );
                                     },
                                 );
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if !is_direct && is_host {
+                            row_resp.context_menu(|ui| {
+                                if is_relay && relay_manual {
+                                    if ui.button("取消手动中继").clicked() {
+                                        set_relay_cmd = Some(None);
+                                        ui.close_menu();
+                                    }
+                                } else if ui.button("设为中继节点").clicked() {
+                                    set_relay_cmd = Some(Some(pid.clone()));
+                                    ui.close_menu();
+                                }
                             });
+                        }
                         ui.add_space(4.0);
                     }
                 });
@@ -909,6 +1143,14 @@ impl OneTableApp {
             ctx.copy_text(room_id.clone());
             self.status_is_error = false;
             self.status_text = format!("已复制房间号：{room_id}");
+        }
+        if copy_direct_clicked {
+            ctx.copy_text(my_direct_link);
+            self.status_is_error = false;
+            self.status_text = "已复制我的直连链接".to_string();
+        }
+        if add_direct_clicked {
+            self.add_direct_peer_from_input();
         }
         if let Some(target) = set_relay_cmd {
             if let Some(handle) = &self.signal {
