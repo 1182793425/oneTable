@@ -3,7 +3,7 @@
 mod app;
 mod config;
 mod direct;
-mod p2p;
+mod kernel;
 mod signal;
 
 use eframe::egui;

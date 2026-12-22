@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::p2p::CandidateAddr;
+use crate::kernel::CandidateAddr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectInvite {

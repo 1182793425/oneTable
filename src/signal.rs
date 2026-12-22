@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 use url::Url;
 
-use crate::p2p::CandidateAddr;
+use crate::kernel::CandidateAddr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerIdentity {
