@@ -161,14 +161,16 @@ pub fn start_heartbeat_engine(
         };
         let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
 
-        // Gather local candidates: LAN + STUN srflx (Ali/Cloudflare/Google).
+        // Gather LAN candidate first and emit IMMEDIATELY so same-LAN / loopback connects in <100ms!
         let mut candidates = Vec::new();
         if let Some(lan_ip) = detect_local_ipv4() {
             candidates.push(CandidateAddr {
                 addr: format!("{lan_ip}:{local_port}"),
                 kind: "lan".to_string(),
             });
+            emit(P2pEvent::LocalCandidates(candidates.clone()));
         }
+        // Then query STUN to append public srflx address for cross-NAT hole punching.
         let stun_servers = [
             "stun.miwifi.com:3478",
             "stun.qq.com:3478",
@@ -182,11 +184,14 @@ pub fn start_heartbeat_engine(
                 };
                 if !candidates.contains(&entry) {
                     candidates.push(entry);
+                    emit(P2pEvent::LocalCandidates(candidates.clone()));
                 }
                 break;
             }
         }
-        emit(P2pEvent::LocalCandidates(candidates));
+        if candidates.is_empty() {
+            emit(P2pEvent::LocalCandidates(candidates));
+        }
 
         let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
 

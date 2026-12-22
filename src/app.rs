@@ -1028,12 +1028,19 @@ impl OneTableApp {
                             .unwrap_or("—");
                         let pstat = status_snapshot.get(pid);
                         let is_alive = *is_me || pstat.map(|s| s.2).unwrap_or(false);
-                        let rtt_label = if *is_me {
-                            "本机".to_string()
-                        } else if let Some((Some(ms), _, true)) = pstat {
-                            format!("直连 {ms}ms")
+                        let (rtt_label, rtt_color, rtt_tip) = if *is_me {
+                            ("本机".to_string(), egui::Color32::GRAY, None)
+                        } else if let Some((Some(ms), addr, true)) = pstat {
+                            let color = if *ms < 30 {
+                                egui::Color32::from_rgb(22, 163, 74)
+                            } else if *ms < 80 {
+                                egui::Color32::from_rgb(217, 119, 6)
+                            } else {
+                                egui::Color32::from_rgb(220, 38, 38)
+                            };
+                            (format!("直连 {ms} ms"), color, addr.clone())
                         } else {
-                            "探测中".to_string()
+                            ("探测中…".to_string(), egui::Color32::from_rgb(217, 119, 6), None)
                         };
                         let dot_color = if is_alive {
                             egui::Color32::from_rgb(22, 163, 74)
@@ -1098,21 +1105,26 @@ impl OneTableApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-
-                                                ui.label(
-                                                    egui::RichText::new(&rtt_label)
-                                                        .size(11.0)
-                                                        .color(if is_alive && !*is_me {
-                                                            egui::Color32::from_rgb(15, 118, 110)
-                                                        } else {
-                                                            egui::Color32::GRAY
-                                                        }),
+                                                let rtt_resp = ui.add_sized(
+                                                    [76.0, 20.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&rtt_label)
+                                                            .size(11.5)
+                                                            .monospace()
+                                                            .color(rtt_color),
+                                                    ),
                                                 );
-                                                ui.label(
-                                                    egui::RichText::new(vip)
-                                                        .size(11.5)
-                                                        .monospace()
-                                                        .color(egui::Color32::from_rgb(82, 82, 91)),
+                                                if let Some(tip) = rtt_tip {
+                                                    rtt_resp.on_hover_text(format!("直连地址：{tip}"));
+                                                }
+                                                ui.add_sized(
+                                                    [82.0, 20.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(vip)
+                                                            .size(11.5)
+                                                            .monospace()
+                                                            .color(egui::Color32::from_rgb(82, 82, 91)),
+                                                    ),
                                                 );
                                             },
                                         );
