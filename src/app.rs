@@ -9,6 +9,7 @@ use crate::{
     remote::{self, ControlMsg, RemoteConfig, ResolutionPreset, PKT_CONTROL_JSON, PKT_FRAME_CHUNK},
     remote_ui::{self, RemoteViewer, ShareSender},
     signal::{self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
+    updater::{self, RemoteVersionInfo, UpdateEvent, UpdateHandle},
 };
 
 const ROW_H: f32 = 28.0;
@@ -71,6 +72,12 @@ pub struct OneTableApp {
     /// Peers currently sharing their desktop (peer_id -> last activity timestamp).
     peer_sharing: HashMap<String, std::time::Instant>,
 
+    // Self-updater state
+    updater: Option<UpdateHandle>,
+    update_checking: bool,
+    update_downloading: bool,
+    available_update: Option<RemoteVersionInfo>,
+
     status_text: String,
     status_is_error: bool,
 }
@@ -99,6 +106,10 @@ impl OneTableApp {
             share_sender: None,
             remote_viewer: None,
             peer_sharing: HashMap::new(),
+            updater: None,
+            update_checking: false,
+            update_downloading: false,
+            available_update: None,
             status_text: "就绪".to_string(),
             status_is_error: false,
         }
@@ -1022,6 +1033,81 @@ impl OneTableApp {
         ui.add_sized([width, ROW_H], egui::Label::new(text).selectable(false));
     }
 
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(handle) = &self.updater {
+            while let Ok(ev) = handle.rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                UpdateEvent::UpToDate => {
+                    self.update_checking = false;
+                    self.available_update = None;
+                    self.updater = None;
+                    self.status_is_error = false;
+                    self.status_text = format!("已是最新版本 v{}", updater::LOCAL_VERSION);
+                }
+                UpdateEvent::Available(info) => {
+                    self.update_checking = false;
+                    self.updater = None;
+                    self.status_is_error = false;
+                    self.status_text = if info.notes.is_empty() {
+                        format!("发现新版本 v{}，点击「更新」安装", info.version)
+                    } else {
+                        format!("发现新版本：{}", info.notes)
+                    };
+                    self.available_update = Some(info);
+                }
+                UpdateEvent::Downloading => {
+                    self.update_downloading = true;
+                    self.status_is_error = false;
+                    self.status_text = "正在下载更新…".to_string();
+                }
+                UpdateEvent::ReadyToRestart => {
+                    self.update_downloading = false;
+                    self.updater = None;
+                    self.status_is_error = false;
+                    self.status_text = "更新已就绪，正在重启…".to_string();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateEvent::Error(msg) => {
+                    self.update_checking = false;
+                    self.update_downloading = false;
+                    self.updater = None;
+                    self.status_is_error = true;
+                    self.status_text = msg;
+                }
+            }
+        }
+    }
+
+    fn trigger_check_update(&mut self, ctx: &egui::Context) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        self.status_is_error = false;
+        self.status_text = "正在检查更新…".to_string();
+        self.updater = Some(updater::check_update(ctx.clone()));
+    }
+
+    fn trigger_install_update(&mut self, ctx: &egui::Context) {
+        if self.update_downloading {
+            return;
+        }
+        let url = self
+            .available_update
+            .as_ref()
+            .map(|u| u.download_url.clone())
+            .unwrap_or_default();
+        self.update_downloading = true;
+        self.status_is_error = false;
+        self.status_text = "正在下载更新…".to_string();
+        self.updater = Some(updater::download_and_install(url, ctx.clone()));
+    }
+
     fn render_top_bar(
         &mut self,
         ctx: &egui::Context,
@@ -1029,6 +1115,12 @@ impl OneTableApp {
         show_back: bool,
         show_settings: bool,
     ) {
+        let mut do_check_update = false;
+        let mut do_install_update = false;
+        let has_update = self.available_update.is_some();
+        let checking = self.update_checking;
+        let downloading = self.update_downloading;
+
         egui::TopBottomPanel::top("top_bar")
             .exact_height(34.0).show_separator_line(false)
             .frame(
@@ -1053,9 +1145,38 @@ impl OneTableApp {
                             self.server_url = self.config.server_url.clone();
                             self.page = Page::Settings;
                         }
+                        if show_settings {
+                            if has_update {
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(if downloading { "更新中" } else { "更新" })
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(22, 163, 74));
+                                if ui.add_enabled(!downloading, btn).clicked() {
+                                    do_install_update = true;
+                                }
+                            } else {
+                                let label = if checking { "检查中" } else { "检查更新" };
+                                if ui
+                                    .add_enabled(
+                                        !checking && !downloading,
+                                        egui::Button::new(label).min_size(egui::vec2(64.0, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_check_update = true;
+                                }
+                            }
+                        }
                     });
                 });
             });
+
+        if do_check_update {
+            self.trigger_check_update(ctx);
+        } else if do_install_update {
+            self.trigger_install_update(ctx);
+        }
     }
 
     fn render_status_bar(&self, ctx: &egui::Context) {
@@ -1855,6 +1976,58 @@ impl OneTableApp {
                         }
                     },
                 );
+
+                ui.add_space(18.0);
+                Self::render_section_header(ui, "版本");
+                ui.add_space(8.0);
+                let mut check_clicked = false;
+                let mut install_clicked = false;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("当前 v{}", updater::LOCAL_VERSION))
+                                .size(12.0)
+                                .monospace()
+                                .color(egui::Color32::from_rgb(82, 82, 91)),
+                        );
+                        ui.add_space(8.0);
+                        if self.available_update.is_some() {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(if self.update_downloading {
+                                    "下载中…"
+                                } else {
+                                    "立即更新"
+                                })
+                                .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(22, 163, 74))
+                            .min_size(egui::vec2(76.0, ROW_H));
+                            if ui.add_enabled(!self.update_downloading, btn).clicked() {
+                                install_clicked = true;
+                            }
+                        } else if ui
+                            .add_enabled(
+                                !self.update_checking && !self.update_downloading,
+                                egui::Button::new(if self.update_checking {
+                                    "检查中…"
+                                } else {
+                                    "检查更新"
+                                })
+                                .min_size(egui::vec2(76.0, ROW_H)),
+                            )
+                            .clicked()
+                        {
+                            check_clicked = true;
+                        }
+                    },
+                );
+                if check_clicked {
+                    self.trigger_check_update(ctx);
+                } else if install_clicked {
+                    self.trigger_install_update(ctx);
+                }
             });
     }
 }
@@ -1862,6 +2035,7 @@ impl OneTableApp {
 impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_signal(ctx);
+        self.poll_updater(ctx);
         match self.page {
             Page::Home => self.render_home(ctx),
             Page::Settings => self.render_settings(ctx),

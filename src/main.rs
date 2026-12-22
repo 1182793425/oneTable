@@ -7,6 +7,7 @@ mod kernel;
 mod remote;
 mod remote_ui;
 mod signal;
+mod updater;
 
 use eframe::egui;
 
