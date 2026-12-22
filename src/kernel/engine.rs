@@ -227,13 +227,13 @@ fn gather_candidates(
         emit_immediate(candidates.clone(), NatKind::Unknown);
     }
 
-    // 3. Query two independent domestic/global STUN servers on the SAME UDP socket
+    // 3. Query our own signalbox STUN first (UDP 8090), then an independent domestic STUN
     //    to accurately classify Cone vs Symmetric NAT and pick the real domestic IP.
     let mut mapped_ports: Vec<SocketAddr> = Vec::new();
     for stun in [
+        "121.36.250.174:8090",
         "stun.miwifi.com:3478",
         "stun.chat.bilibili.com:3478",
-        "stun.cloudflare.com:3478",
     ] {
         if let Some(pub_addr) = query_stun(sock_v4, stun) {
             // Only add the FIRST domestic reflexive IP to candidates so proxy split-tunneling
