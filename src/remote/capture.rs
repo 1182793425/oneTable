@@ -16,6 +16,12 @@ pub enum CaptureOutcome<'a> {
     Failed,
 }
 
+pub enum BgraOutcome<'a> {
+    Frame { data: &'a [u8], width: u32, height: u32 },
+    Unchanged,
+    Failed,
+}
+
 #[cfg(windows)]
 pub struct CaptureSession {
     dxgi: Option<DxgiCapture>,
@@ -88,6 +94,56 @@ impl CaptureSession {
             "DXGI"
         } else {
             "GDI"
+        }
+    }
+
+    pub fn current_dimensions(&self) -> (u32, u32) {
+        if let Some(ref d) = self.dxgi {
+            (d.width, d.height)
+        } else {
+            (self.width.max(2) as u32, self.height.max(2) as u32)
+        }
+    }
+
+    /// Acquires the latest desktop BGRA framebuffer (DXGI preferred, GDI fallback)
+    /// without CPU JPEG encoding — feeds straight into the hardware H.265/AV1 encoder pipe.
+    pub fn capture_bgra(&mut self) -> BgraOutcome<'_> {
+        let (src_w, src_h, use_dxgi_buf) = if let Some(ref mut dxgi) = self.dxgi {
+            match dxgi.acquire_frame(16) {
+                DxgiFrame::NewFrame => (dxgi.width, dxgi.height, true),
+                DxgiFrame::Unchanged => return BgraOutcome::Unchanged,
+                DxgiFrame::Lost => {
+                    self.dxgi = None;
+                    self.dxgi_retry_countdown = 120;
+                    match self.capture_gdi() {
+                        Some((w, h)) => (w as u32, h as u32, false),
+                        None => return BgraOutcome::Failed,
+                    }
+                }
+            }
+        } else {
+            if self.dxgi_retry_countdown > 0 {
+                self.dxgi_retry_countdown -= 1;
+            } else if let Some(d) = DxgiCapture::new() {
+                self.dxgi = Some(d);
+            } else {
+                self.dxgi_retry_countdown = 180;
+            }
+            match self.capture_gdi() {
+                Some((w, h)) => (w as u32, h as u32, false),
+                None => return BgraOutcome::Failed,
+            }
+        };
+
+        let data: &[u8] = if use_dxgi_buf {
+            &self.dxgi.as_ref().unwrap().bgra
+        } else {
+            &self.bgra
+        };
+        BgraOutcome::Frame {
+            data,
+            width: src_w,
+            height: src_h,
         }
     }
 
@@ -258,6 +314,12 @@ impl CaptureSession {
     }
     pub fn backend_label(&self) -> &'static str {
         "N/A"
+    }
+    pub fn current_dimensions(&self) -> (u32, u32) {
+        (1920, 1080)
+    }
+    pub fn capture_bgra(&mut self) -> BgraOutcome<'_> {
+        BgraOutcome::Failed
     }
     pub fn capture_jpeg(
         &mut self,

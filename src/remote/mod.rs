@@ -108,6 +108,10 @@ pub enum ControlMsg {
         port: u16,
         codec: String,
         capture: String,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
     },
 }
 

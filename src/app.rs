@@ -72,8 +72,8 @@ pub struct OneTableApp {
     remote_viewer: Option<RemoteViewer>,
     /// Peers currently sharing their desktop (peer_id -> last activity timestamp).
     peer_sharing: HashMap<String, std::time::Instant>,
-    /// Optional direct TCP video stream offers (peer_id -> (port, codec, capture)).
-    peer_stream_offers: HashMap<String, (u16, String, String)>,
+    /// Optional direct TCP video stream offers (peer_id -> (port, codec, capture, width, height)).
+    peer_stream_offers: HashMap<String, (u16, String, String, u32, u32)>,
 
     // Self-updater state
     updater: Option<UpdateHandle>,
@@ -441,7 +441,7 @@ impl OneTableApp {
                     .map(|p| p.identity.display_name.clone())
             })
             .unwrap_or_else(|| "对方".to_string());
-        let stream_offer = self.peer_stream_offers.get(&peer_id).and_then(|(port, codec, capture)| {
+        let stream_offer = self.peer_stream_offers.get(&peer_id).and_then(|(port, codec, capture, w, h)| {
             let ip = self
                 .active_room
                 .as_ref()
@@ -449,7 +449,7 @@ impl OneTableApp {
                 .and_then(|s| s.endpoint.as_deref())
                 .and_then(|ep| ep.parse::<std::net::SocketAddr>().ok())
                 .map(|sa| sa.ip())?;
-            Some((ip, *port, codec.clone(), capture.clone()))
+            Some((ip, *port, codec.clone(), capture.clone(), *w, *h))
         });
         self.remote_viewer = Some(RemoteViewer::new(
             peer_id,
@@ -1078,11 +1078,15 @@ impl OneTableApp {
                                     port,
                                     codec,
                                     capture,
+                                    width,
+                                    height,
                                 } => {
                                     self.peer_sharing
                                         .insert(from_peer_id.clone(), std::time::Instant::now());
-                                    self.peer_stream_offers
-                                        .insert(from_peer_id.clone(), (port, codec, capture));
+                                    self.peer_stream_offers.insert(
+                                        from_peer_id.clone(),
+                                        (port, codec, capture, width, height),
+                                    );
                                 }
                                 ControlMsg::FileOffer {
                                     id,
