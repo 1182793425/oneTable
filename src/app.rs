@@ -241,56 +241,83 @@ impl OneTableApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(340.0, 270.0)));
     }
 
-    fn render_settings_dialog(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
-            return;
-        }
-        let mut open = self.settings_open;
-        let mut save_clicked = false;
-        let mut reset_clicked = false;
-
-        egui::Window::new("设置")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(290.0, 110.0))
+    fn render_settings_page(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("settings_header")
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(245, 245, 245))
+                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(212, 212, 216)))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("信令服务器地址").size(12.0).color(egui::Color32::GRAY));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.server_url)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(crate::config::DEFAULT_SERVER_URL),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("保存").clicked() {
-                        save_clicked = true;
-                    }
-                    if ui.button("恢复默认").clicked() {
-                        reset_clicked = true;
-                    }
+                ui.horizontal_centered(|ui| {
+                    ui.label(egui::RichText::new("设置").strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("返回").clicked() {
+                            self.server_url = self.config.server_url.clone();
+                            self.settings_open = false;
+                        }
+                    });
                 });
             });
 
-        if reset_clicked {
-            self.server_url = crate::config::DEFAULT_SERVER_URL.to_string();
-        }
-        if save_clicked {
-            let trimmed = self.server_url.trim().to_string();
-            if trimmed.is_empty() {
-                self.status_is_error = true;
-                self.status_text = "服务器地址不能为空".to_string();
-            } else {
-                self.server_url = trimmed.clone();
-                self.config.server_url = trimmed;
-                self.config.save();
-                self.status_is_error = false;
-                self.status_text = "已保存服务器设置".to_string();
-                open = false;
-            }
-        }
-        self.settings_open = open;
+        self.render_status_bar(ctx);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(16, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("连接").strong().size(13.0));
+                ui.separator();
+                ui.add_space(6.0);
+
+                egui::Grid::new("settings_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("信令服务器");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.server_url)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(crate::config::DEFAULT_SERVER_URL),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new("保存").min_size(egui::vec2(72.0, 26.0)))
+                        .clicked()
+                    {
+                        let trimmed = self.server_url.trim().to_string();
+                        if trimmed.is_empty() {
+                            self.status_is_error = true;
+                            self.status_text = "服务器地址不能为空".to_string();
+                        } else {
+                            self.server_url = trimmed.clone();
+                            self.config.server_url = trimmed;
+                            self.config.save();
+                            self.status_is_error = false;
+                            self.status_text = "已保存服务器设置".to_string();
+                            self.settings_open = false;
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("恢复默认").min_size(egui::vec2(84.0, 26.0)))
+                        .clicked()
+                    {
+                        self.server_url = crate::config::DEFAULT_SERVER_URL.to_string();
+                    }
+                });
+            });
     }
 
     fn render_status_bar(&self, ctx: &egui::Context) {
@@ -509,11 +536,14 @@ impl OneTableApp {
 impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
+        if self.settings_open {
+            self.render_settings_page(ctx);
+            return;
+        }
         match &self.session {
             Session::SignedOut => self.render_signed_out(ctx),
             _ => self.render_signed_in(ctx),
         }
-        self.render_settings_dialog(ctx);
         self.render_guest_dialog(ctx);
     }
 }
