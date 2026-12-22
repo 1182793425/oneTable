@@ -11,8 +11,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("oneTable")
-            .with_inner_size([520.0, 620.0])
-            .with_min_inner_size([400.0, 500.0]),
+            .with_inner_size([360.0, 340.0])
+            .with_min_inner_size([320.0, 280.0]),
         ..Default::default()
     };
 
