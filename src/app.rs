@@ -20,7 +20,6 @@ enum Page {
     Settings,
     OnlineRoom { is_host: bool },
     InRoom,
-    DirectRoom { is_host: bool },
 }
 
 struct PeerLinkStatus {
@@ -923,7 +922,7 @@ impl OneTableApp {
                 });
         } else {
             egui::TopBottomPanel::top("direct_info_bar")
-                .exact_height(66.0)
+                .exact_height(84.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(250, 250, 250))
@@ -931,54 +930,70 @@ impl OneTableApp {
                             0.5_f32,
                             egui::Color32::from_rgb(228, 228, 231),
                         ))
-                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
                 )
                 .show(ctx, |ui| {
                     let gap = ui.spacing().item_spacing.x;
                     let total_w = ui.available_width();
+
+                    // Step 1: Copy my link (no ugly raw link text shown)
                     ui.allocate_ui_with_layout(
                         egui::vec2(total_w, 24.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.label(egui::RichText::new("我的链接").size(11.5).color(egui::Color32::GRAY));
-                            let mut link_view = my_direct_link.clone();
-                            let w = (total_w - 54.0 - 46.0 - gap * 2.0).max(80.0);
-                            ui.add_sized(
-                                [w, 22.0],
-                                egui::TextEdit::singleline(&mut link_view)
-                                    .hint_text("探测中…")
-                                    .vertical_align(egui::Align::Center),
-                            );
                             if ui
                                 .add_enabled(
                                     !my_direct_link.is_empty(),
-                                    egui::Button::new("复制").min_size(egui::vec2(46.0, 22.0)),
+                                    egui::Button::new("复制我的链接").min_size(egui::vec2(94.0, 24.0)),
                                 )
                                 .clicked()
                             {
                                 copy_direct_clicked = true;
                             }
+                            ui.label(
+                                egui::RichText::new(if my_direct_link.is_empty() {
+                                    "正在生成本机地址…"
+                                } else {
+                                    "第 1 步：发给对方（同一局域网只需一方添加）"
+                                })
+                                .size(11.5)
+                                .color(egui::Color32::GRAY),
+                            );
                         },
                     );
-                    ui.add_space(4.0);
+
+                    ui.add_space(6.0);
+
+                    // Step 2: Paste friend's link
                     ui.allocate_ui_with_layout(
                         egui::vec2(total_w, 24.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.label(egui::RichText::new("添加对方").size(11.5).color(egui::Color32::GRAY));
-                            let w = (total_w - 54.0 - 46.0 - gap * 2.0).max(80.0);
+                            ui.label(
+                                egui::RichText::new("第 2 步")
+                                    .size(11.5)
+                                    .color(egui::Color32::GRAY),
+                            );
+                            let w = (total_w - 46.0 - 52.0 - gap * 2.0).max(80.0);
                             let resp = ui.add_sized(
-                                [w, 22.0],
+                                [w, 24.0],
                                 egui::TextEdit::singleline(&mut self.direct_link_input)
-                                    .hint_text("粘贴对方链接…")
+                                    .hint_text("粘贴对方发来的链接")
                                     .vertical_align(egui::Align::Center),
                             );
                             if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                                || ui.add_sized([46.0, 22.0], egui::Button::new("添加")).clicked()
+                                || ui.add_sized([52.0, 24.0], egui::Button::new("添加")).clicked()
                             {
                                 add_direct_clicked = true;
                             }
                         },
+                    );
+
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("外网直连时，双方互贴一次链接即可完成打洞")
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(140, 140, 150)),
                     );
                 });
         }
@@ -1174,55 +1189,6 @@ impl OneTableApp {
         }
     }
 
-    fn render_direct_room(&mut self, ctx: &egui::Context, is_host: bool) {
-        self.render_top_bar(
-            ctx,
-            if is_host {
-                "直连 · 生成链接"
-            } else {
-                "直连 · 加入链接"
-            },
-            true,
-            false,
-        );
-
-        self.render_status_bar(ctx);
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(14, 16)),
-            )
-            .show(ctx, |ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let total_w = ui.available_width();
-                if is_host {
-                    ui.label(
-                        egui::RichText::new("将在本机监听 UDP 端口并生成直连链接，发送给好友即可加入。")
-                            .size(12.0)
-                            .color(egui::Color32::GRAY),
-                    );
-                } else {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(total_w, ROW_H),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            Self::fixed_label(ui, "链接", LABEL_W);
-                            let input_w = (total_w - LABEL_W - gap).max(80.0);
-                            Self::fixed_input(
-                                ui,
-                                &mut self.direct_link_input,
-                                input_w,
-                                "onetable://...",
-                                false,
-                            );
-                        },
-                    );
-                }
-            });
-    }
-
     fn render_settings(&mut self, ctx: &egui::Context) {
         self.render_top_bar(ctx, "设置", true, false);
 
@@ -1296,7 +1262,6 @@ impl eframe::App for OneTableApp {
             Page::Settings => self.render_settings(ctx),
             Page::OnlineRoom { is_host } => self.render_online_room(ctx, is_host),
             Page::InRoom => self.render_in_room(ctx),
-            Page::DirectRoom { is_host } => self.render_direct_room(ctx, is_host),
         }
     }
 }
