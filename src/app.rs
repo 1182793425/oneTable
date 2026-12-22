@@ -495,14 +495,35 @@ impl OneTableApp {
                     alive,
                 } => {
                     if let Some(room) = &mut self.active_room {
+                        let was_alive = room
+                            .peer_status
+                            .get(&peer_id)
+                            .map(|s| s.alive)
+                            .unwrap_or(false);
                         room.peer_status.insert(
-                            peer_id,
+                            peer_id.clone(),
                             PeerLinkStatus {
                                 rtt_ms,
                                 direct_addr,
                                 alive,
                             },
                         );
+                        if alive && !was_alive {
+                            let name = room
+                                .peers
+                                .iter()
+                                .find(|p| p.identity.peer_id == peer_id)
+                                .map(|p| p.identity.display_name.as_str())
+                                .unwrap_or("成员");
+                            self.status_is_error = false;
+                            self.status_text = match rtt_ms {
+                                Some(ms) => format!("已直连 {name}（{ms} ms）"),
+                                None => format!("已直连 {name}"),
+                            };
+                        } else if !alive && was_alive {
+                            self.status_is_error = false;
+                            self.status_text = "连接中断，重连中…".to_string();
+                        }
                     }
                 }
             }
