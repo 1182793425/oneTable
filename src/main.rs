@@ -1,9 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod api;
 mod app;
 mod config;
-mod models;
 
 use eframe::egui;
 
@@ -11,8 +9,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("oneTable")
-            .with_inner_size([340.0, 270.0])
-            .with_min_inner_size([300.0, 240.0]),
+            .with_inner_size([320.0, 290.0])
+            .with_min_inner_size([280.0, 250.0]),
         ..Default::default()
     };
 

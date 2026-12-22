@@ -1,50 +1,31 @@
-use std::sync::mpsc::{self, Receiver, Sender};
-
 use eframe::egui;
 
-use crate::{
-    api,
-    config::LocalConfig,
-    models::{AuthPayload, PublicUser},
-};
+use crate::config::LocalConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthTab {
-    Login,
-    Register,
-}
-
-enum Session {
-    SignedOut,
-    Guest { nickname: String },
-    Account { user: PublicUser, token: String },
-}
-
-enum AsyncEvent {
-    AuthDone(Result<AuthPayload, String>),
-    ResumeDone(Result<PublicUser, String>),
+enum Page {
+    Home,
+    Settings,
+    OnlineRoom {
+        is_host: bool,
+    },
+    DirectRoom,
 }
 
 pub struct OneTableApp {
     config: LocalConfig,
-    session: Session,
+    page: Page,
 
-    tab: AuthTab,
+    // Home fields
+    nickname: String,
     server_url: String,
-    username: String,
-    password: String,
-    display_name: String,
-    guest_name: String,
+    room_name: String,
+    room_password: String,
+    join_room_id: String,
+    direct_link: String,
 
-    busy: bool,
-    settings_open: bool,
-    guest_dialog_open: bool,
-    guest_error: Option<String>,
     status_text: String,
     status_is_error: bool,
-
-    tx: Sender<AsyncEvent>,
-    rx: Receiver<AsyncEvent>,
 }
 
 impl OneTableApp {
@@ -53,195 +34,285 @@ impl OneTableApp {
         apply_compact_style(&cc.egui_ctx);
 
         let config = LocalConfig::load();
-        let (tx, rx) = mpsc::channel();
-
-        let mut app = Self {
+        Self {
+            nickname: config.nickname.clone(),
             server_url: config.server_url.clone(),
-            username: config.last_username.clone(),
             config,
-            session: Session::SignedOut,
-            tab: AuthTab::Login,
-            password: String::new(),
-            display_name: String::new(),
-            guest_name: String::new(),
-            busy: false,
-            settings_open: false,
-            guest_dialog_open: false,
-            guest_error: None,
+            page: Page::Home,
+            room_name: String::new(),
+            room_password: String::new(),
+            join_room_id: String::new(),
+            direct_link: String::new(),
             status_text: "就绪".to_string(),
             status_is_error: false,
-            tx,
-            rx,
-        };
-
-        if let Some(token) = app.config.token.clone() {
-            app.busy = true;
-            app.status_text = "恢复会话…".to_string();
-            let base = app.server_url.clone();
-            let tx = app.tx.clone();
-            let ctx = cc.egui_ctx.clone();
-            std::thread::spawn(move || {
-                let res = api::fetch_me(&base, &token);
-                let _ = tx.send(AsyncEvent::ResumeDone(res));
-                ctx.request_repaint();
-            });
-        }
-
-        app
-    }
-
-    fn poll_events(&mut self, ctx: &egui::Context) {
-        while let Ok(evt) = self.rx.try_recv() {
-            self.busy = false;
-            match evt {
-                AsyncEvent::AuthDone(Ok(payload)) => {
-                    self.status_is_error = false;
-                    self.status_text = "已连接".to_string();
-                    self.password.clear();
-                    self.config.server_url = self.server_url.trim().to_string();
-                    self.config.last_username = payload.user.username.clone();
-                    self.config.token = Some(payload.token.clone());
-                    self.config.save();
-                    self.session = Session::Account {
-                        user: payload.user,
-                        token: payload.token,
-                    };
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 500.0)));
-                }
-                AsyncEvent::AuthDone(Err(err)) => {
-                    self.status_is_error = true;
-                    self.status_text = err;
-                }
-                AsyncEvent::ResumeDone(Ok(user)) => {
-                    self.status_is_error = false;
-                    self.status_text = "已连接".to_string();
-                    if let Some(token) = self.config.token.clone() {
-                        self.session = Session::Account { user, token };
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 500.0)));
-                    }
-                }
-                AsyncEvent::ResumeDone(Err(_)) => {
-                    self.status_is_error = false;
-                    self.status_text = "就绪".to_string();
-                    self.config.token = None;
-                    self.config.save();
-                }
-            }
         }
     }
 
-    fn submit_auth(&mut self, ctx: &egui::Context) {
-        if self.busy {
-            return;
-        }
-        let base = self.server_url.trim().to_string();
-        let username = self.username.trim().to_string();
-        let password = self.password.clone();
-        let display_name = self.display_name.trim().to_string();
-
-        if base.is_empty() || username.is_empty() || password.is_empty() {
-            self.status_is_error = true;
-            self.status_text = "请填写完整信息".to_string();
-            return;
-        }
-
-        self.busy = true;
-        self.status_is_error = false;
-        self.status_text = if self.tab == AuthTab::Login {
-            "登录中…".to_string()
-        } else {
-            "注册中…".to_string()
-        };
-
-        let tab = self.tab;
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let res = match tab {
-                AuthTab::Login => api::login(&base, &username, &password),
-                AuthTab::Register => api::register(&base, &username, &password, &display_name),
-            };
-            let _ = tx.send(AsyncEvent::AuthDone(res));
-            ctx.request_repaint();
-        });
-    }
-
-    fn enter_guest(&mut self, ctx: &egui::Context) {
-        let nick = self.guest_name.trim().to_string();
+    fn save_nickname(&mut self) -> Option<String> {
+        let nick = self.nickname.trim().to_string();
         if nick.is_empty() {
-            self.guest_error = Some("请输入昵称".to_string());
-            return;
+            self.status_is_error = true;
+            self.status_text = "请先输入昵称".to_string();
+            return None;
         }
-        self.guest_error = None;
-        self.guest_dialog_open = false;
-        self.session = Session::Guest { nickname: nick };
+        self.nickname = nick.clone();
+        self.config.nickname = nick.clone();
+        self.config.save();
         self.status_is_error = false;
-        self.status_text = "游客模式".to_string();
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 500.0)));
+        Some(nick)
     }
 
-    fn render_guest_dialog(&mut self, ctx: &egui::Context) {
-        if !self.guest_dialog_open {
-            return;
-        }
-        let mut open = self.guest_dialog_open;
-        let mut confirm = false;
-        let mut cancel = false;
-
-        egui::Window::new("游客进入")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(260.0, 100.0))
+    fn render_status_bar(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(24.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(240, 240, 240))
+                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(212, 212, 216)))
+                    .inner_margin(egui::Margin::symmetric(8, 2)),
+            )
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("请输入昵称").size(12.0).color(egui::Color32::GRAY));
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.guest_name)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("例如：小明"),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    confirm = true;
-                }
-                if let Some(err) = &self.guest_error {
-                    ui.colored_label(egui::Color32::from_rgb(200, 30, 30), err);
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("进入").clicked() {
-                        confirm = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        cancel = true;
-                        self.guest_error = None;
-                    }
+                ui.horizontal_centered(|ui| {
+                    let color = if self.status_is_error {
+                        egui::Color32::from_rgb(200, 30, 30)
+                    } else {
+                        egui::Color32::from_rgb(82, 82, 91)
+                    };
+                    ui.label(egui::RichText::new(&self.status_text).size(11.5).color(color));
+                });
+            });
+    }
+
+    fn render_home(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("home_header")
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(245, 245, 245))
+                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(212, 212, 216)))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(egui::RichText::new("oneTable").strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("设置").clicked() {
+                            self.server_url = self.config.server_url.clone();
+                            self.page = Page::Settings;
+                        }
+                    });
                 });
             });
 
-        self.guest_dialog_open = open && !cancel;
-        if confirm {
-            self.enter_guest(ctx);
-        }
-    }
+        self.render_status_bar(ctx);
 
-    fn do_logout(&mut self, ctx: &egui::Context) {
-        if let Session::Account { token, .. } = &self.session {
-            let base = self.server_url.trim().to_string();
-            let token = token.clone();
-            std::thread::spawn(move || {
-                let _ = api::logout(&base, &token);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(16, 16)),
+            )
+            .show(ctx, |ui| {
+                egui::Grid::new("nick_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("昵称");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.nickname)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("输入显示昵称"),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(14.0);
+
+                let btn_w = ui.available_width();
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("创建房间").strong().size(13.5))
+                            .min_size(egui::vec2(btn_w, 34.0)),
+                    )
+                    .clicked()
+                {
+                    if self.save_nickname().is_some() {
+                        self.page = Page::OnlineRoom { is_host: true };
+                        self.status_text = "信令建房（待连接）".to_string();
+                    }
+                }
+
+                ui.add_space(8.0);
+
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("无服直连").size(13.5))
+                            .min_size(egui::vec2(btn_w, 34.0)),
+                    )
+                    .clicked()
+                {
+                    if self.save_nickname().is_some() {
+                        self.page = Page::DirectRoom;
+                        self.status_text = "无服直连模式（不走服务器）".to_string();
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.join_room_id)
+                            .desired_width(ui.available_width() - 78.0)
+                            .hint_text("输入房间号加入"),
+                    );
+                    if ui
+                        .add_sized([72.0, 26.0], egui::Button::new("加入"))
+                        .clicked()
+                    {
+                        if self.save_nickname().is_some() {
+                            if self.join_room_id.trim().is_empty() {
+                                self.status_is_error = true;
+                                self.status_text = "请输入房间号".to_string();
+                            } else {
+                                self.page = Page::OnlineRoom { is_host: false };
+                                self.status_text = format!("准备加入 {}", self.join_room_id.trim());
+                            }
+                        }
+                    }
+                });
             });
-        }
-        self.config.token = None;
-        self.config.save();
-        self.session = Session::SignedOut;
-        self.status_is_error = false;
-        self.status_text = "已退出".to_string();
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(340.0, 270.0)));
     }
 
-    fn render_settings_page(&mut self, ctx: &egui::Context) {
+    fn render_online_room(&mut self, ctx: &egui::Context, is_host: bool) {
+        egui::TopBottomPanel::top("online_header")
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(245, 245, 245))
+                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(212, 212, 216)))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(if is_host { "创建房间" } else { "加入房间" })
+                            .strong()
+                            .size(13.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("返回").clicked() {
+                            self.page = Page::Home;
+                            self.status_is_error = false;
+                            self.status_text = "就绪".to_string();
+                        }
+                        if ui.small_button("设置").clicked() {
+                            self.server_url = self.config.server_url.clone();
+                            self.page = Page::Settings;
+                        }
+                    });
+                });
+            });
+
+        self.render_status_bar(ctx);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(16, 16)),
+            )
+            .show(ctx, |ui| {
+                egui::Grid::new("room_form")
+                    .num_columns(2)
+                    .spacing([10.0, 10.0])
+                    .show(ui, |ui| {
+                        if is_host {
+                            ui.label("房间名");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.room_name)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("例如：今晚开黑"),
+                            );
+                            ui.end_row();
+                        } else {
+                            ui.label("房间号");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.join_room_id)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                        }
+                        ui.label("密码");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.room_password)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("可选"),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(format!("信令地址：{}（下一步接入 WS 建连与打洞）", self.config.server_url))
+                        .size(11.5)
+                        .color(egui::Color32::GRAY),
+                );
+            });
+    }
+
+    fn render_direct_room(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("direct_header")
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(245, 245, 245))
+                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(212, 212, 216)))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(egui::RichText::new("无服直连").strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("返回").clicked() {
+                            self.page = Page::Home;
+                            self.status_is_error = false;
+                            self.status_text = "就绪".to_string();
+                        }
+                    });
+                });
+            });
+
+        self.render_status_bar(ctx);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(16, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("粘贴对方直连链接（onetable://...）").size(12.0).color(egui::Color32::GRAY));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.direct_link)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("onetable://join?..."),
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("（下一步接入：生成本机直连链接与 P2P 握手）")
+                        .size(11.5)
+                        .color(egui::Color32::GRAY),
+                );
+            });
+    }
+
+    fn render_settings(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("settings_header")
             .exact_height(34.0)
             .frame(
@@ -256,7 +327,7 @@ impl OneTableApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("返回").clicked() {
                             self.server_url = self.config.server_url.clone();
-                            self.settings_open = false;
+                            self.page = Page::Home;
                         }
                     });
                 });
@@ -307,7 +378,7 @@ impl OneTableApp {
                             self.config.save();
                             self.status_is_error = false;
                             self.status_text = "已保存服务器设置".to_string();
-                            self.settings_open = false;
+                            self.page = Page::Home;
                         }
                     }
                     if ui
@@ -319,232 +390,16 @@ impl OneTableApp {
                 });
             });
     }
-
-    fn render_status_bar(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(24.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(240, 240, 240))
-                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(212, 212, 216)))
-                    .inner_margin(egui::Margin::symmetric(8, 2)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let color = if self.status_is_error {
-                        egui::Color32::from_rgb(200, 30, 30)
-                    } else {
-                        egui::Color32::from_rgb(82, 82, 91)
-                    };
-                    ui.label(egui::RichText::new(&self.status_text).size(11.5).color(color));
-                });
-            });
-    }
-
-    fn render_signed_out(&mut self, ctx: &egui::Context) {
-        // Compact top bar (Radmin-style minimal header)
-        egui::TopBottomPanel::top("login_header")
-            .exact_height(34.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(245, 245, 245))
-                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(212, 212, 216)))
-                    .inner_margin(egui::Margin::symmetric(10, 4)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(egui::RichText::new("oneTable").strong().size(13.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("设置").clicked() {
-                            self.settings_open = true;
-                        }
-                        if ui
-                            .selectable_label(self.tab == AuthTab::Register, "注册")
-                            .clicked()
-                        {
-                            self.tab = AuthTab::Register;
-                            self.status_is_error = false;
-                            self.status_text = "就绪".to_string();
-                        }
-                        if ui
-                            .selectable_label(self.tab == AuthTab::Login, "登录")
-                            .clicked()
-                        {
-                            self.tab = AuthTab::Login;
-                            self.status_is_error = false;
-                            self.status_text = "就绪".to_string();
-                        }
-                    });
-                });
-            });
-
-        self.render_status_bar(ctx);
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(16, 16)),
-            )
-            .show(ctx, |ui| {
-                egui::Grid::new("auth_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label("用户名");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.username)
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.end_row();
-
-                        ui.label("密码");
-                        let pw = ui.add(
-                            egui::TextEdit::singleline(&mut self.password)
-                                .password(true)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            self.submit_auth(ctx);
-                        }
-                        ui.end_row();
-
-                        if self.tab == AuthTab::Register {
-                            ui.label("昵称");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.display_name)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("可选"),
-                            );
-                            ui.end_row();
-                        }
-                    });
-
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    let action_text = match self.tab {
-                        AuthTab::Login => "登录",
-                        AuthTab::Register => "注册",
-                    };
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new(action_text).min_size(egui::vec2(88.0, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        self.submit_auth(ctx);
-                    }
-
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new("游客进入").min_size(egui::vec2(88.0, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        self.guest_error = None;
-                        self.guest_dialog_open = true;
-                    }
-                });
-            });
-    }
-
-    fn render_signed_in(&mut self, ctx: &egui::Context) {
-        let (name, mode_tag, is_online) = match &self.session {
-            Session::Account { user, .. } => {
-                (format!("{} (@{})", user.display_name, user.username), "登录", true)
-            }
-            Session::Guest { nickname } => (nickname.clone(), "游客", false),
-            Session::SignedOut => return,
-        };
-
-        // Top header bar (Radmin VPN style: identity + power/logout)
-        egui::TopBottomPanel::top("main_header")
-            .exact_height(38.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(245, 245, 245))
-                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(212, 212, 216)))
-                    .inner_margin(egui::Margin::symmetric(10, 4)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let dot_color = if is_online {
-                        egui::Color32::from_rgb(22, 163, 74)
-                    } else {
-                        egui::Color32::from_rgb(161, 161, 170)
-                    };
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 4.0, dot_color);
-                    ui.label(egui::RichText::new(&name).strong().size(13.0));
-                    ui.label(
-                        egui::RichText::new(format!("[{mode_tag}]"))
-                            .size(11.5)
-                            .color(egui::Color32::GRAY),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("退出").clicked() {
-                            self.do_logout(ctx);
-                        }
-                        if ui.small_button("设置").clicked() {
-                            self.settings_open = true;
-                        }
-                    });
-                });
-            });
-
-        // Compact action toolbar
-        egui::TopBottomPanel::top("main_toolbar")
-            .exact_height(32.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(250, 250, 250))
-                    .stroke(egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(228, 228, 231)))
-                    .inner_margin(egui::Margin::symmetric(8, 3)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let _ = ui.add_enabled(false, egui::Button::new("创建网络").small());
-                    let _ = ui.add_enabled(false, egui::Button::new("加入网络").small());
-                    let _ = ui.add_enabled(false, egui::Button::new("添加好友").small());
-                });
-            });
-
-        self.render_status_bar(ctx);
-
-        // Dense list area (ready for friends & rooms tree)
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::WHITE)
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("（暂无好友 / 网络，下一步接入）")
-                        .size(12.0)
-                        .color(egui::Color32::GRAY),
-                );
-            });
-    }
 }
 
 impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_events(ctx);
-        if self.settings_open {
-            self.render_settings_page(ctx);
-            return;
+        match self.page {
+            Page::Home => self.render_home(ctx),
+            Page::Settings => self.render_settings(ctx),
+            Page::OnlineRoom { is_host } => self.render_online_room(ctx, is_host),
+            Page::DirectRoom => self.render_direct_room(ctx),
         }
-        match &self.session {
-            Session::SignedOut => self.render_signed_out(ctx),
-            _ => self.render_signed_in(ctx),
-        }
-        self.render_guest_dialog(ctx);
     }
 }
 

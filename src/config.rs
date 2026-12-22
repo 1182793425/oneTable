@@ -8,16 +8,14 @@ pub const DEFAULT_SERVER_URL: &str = "http://121.36.250.174:8090";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalConfig {
     pub server_url: String,
-    pub token: Option<String>,
-    pub last_username: String,
+    pub nickname: String,
 }
 
 impl Default for LocalConfig {
     fn default() -> Self {
         Self {
             server_url: DEFAULT_SERVER_URL.to_string(),
-            token: None,
-            last_username: String::new(),
+            nickname: "玩家".to_string(),
         }
     }
 }
