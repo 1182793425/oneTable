@@ -24,7 +24,6 @@ const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [380.0, 290.0];
-const SETTINGS_SIZE: [f32; 2] = [380.0, 430.0];
 const ROOM_SIZE: [f32; 2] = [560.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
 const COL_VLAN_W: f32 = 48.0;
@@ -135,6 +134,9 @@ pub struct OneTableApp {
     signal: Option<SignalHandle>,
     p2p: Option<KernelHandle>,
     vlan: Option<VlanSession>,
+    vlan_connecting: bool,
+    vlan_rx: Option<Receiver<Result<VlanSession, String>>>,
+    show_admin_modal: bool,
     active_room: Option<ActiveRoom>,
     connecting: bool,
     speedtesting_peer: Option<String>,
@@ -182,6 +184,9 @@ impl OneTableApp {
             signal: None,
             p2p: None,
             vlan: None,
+            vlan_connecting: false,
+            vlan_rx: None,
+            show_admin_modal: false,
             active_room: None,
             connecting: false,
             speedtesting_peer: None,
@@ -494,20 +499,37 @@ impl OneTableApp {
         vlan.update_routes(map);
     }
 
-    fn toggle_vlan(&mut self) {
+    fn stop_vlan_async(&mut self) {
+        self.vlan_connecting = false;
+        self.vlan_rx = None;
         if let Some(mut v) = self.vlan.take() {
-            v.stop();
+            std::thread::spawn(move || {
+                v.stop();
+            });
+        }
+    }
+
+    fn toggle_vlan(&mut self, ctx: &egui::Context) {
+        if self.vlan_connecting {
+            return;
+        }
+        if self.vlan.is_some() {
+            self.stop_vlan_async();
             if let Some(p2p) = &self.p2p {
                 p2p.cmd(KernelCmd::SetVlanJoined(false));
             }
-            self.set_status("已退出局域网服务，虚拟网卡已删除", false);
+            self.set_status("已退出局域网服务，正在清理虚拟网卡…", false);
+            return;
+        }
+        if !is_running_as_admin() {
+            self.show_admin_modal = true;
             return;
         }
         let (Some(p2p), Some(room)) = (&self.p2p, &self.active_room) else {
             self.set_status("请先进入房间", true);
             return;
         };
-        let Some(my_ip) = room.self_peer.identity.virtual_ip.as_deref() else {
+        let Some(my_ip) = room.self_peer.identity.virtual_ip.clone() else {
             self.set_status("当前未分配虚拟 IP", true);
             return;
         };
@@ -519,11 +541,43 @@ impl OneTableApp {
                 }
             }
         }
-        match VlanSession::start(my_ip, p2p.rt_cmd_tx.clone(), initial_routes) {
+        let rt_tx = p2p.rt_cmd_tx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let res = VlanSession::start(&my_ip, rt_tx, initial_routes);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+        self.vlan_connecting = true;
+        self.vlan_rx = Some(rx);
+        self.set_status("正在连接局域网服务…", false);
+        ctx.request_repaint();
+    }
+
+    fn poll_vlan(&mut self) {
+        let Some(rx) = &self.vlan_rx else {
+            return;
+        };
+        let Ok(res) = rx.try_recv() else {
+            return;
+        };
+        self.vlan_rx = None;
+        self.vlan_connecting = false;
+        match res {
             Ok(sess) => {
+                // If user left the room while connecting, drop immediately to remove adapter & firewall rule.
+                if self.active_room.is_none() || self.p2p.is_none() {
+                    std::thread::spawn(move || drop(sess));
+                    return;
+                }
+                let ip = sess.local_ip;
                 self.vlan = Some(sess);
-                p2p.cmd(KernelCmd::SetVlanJoined(true));
-                self.set_status(format!("已加入局域网服务（{my_ip}/24）"), false);
+                self.sync_vlan_routes();
+                if let Some(p2p) = &self.p2p {
+                    p2p.cmd(KernelCmd::SetVlanJoined(true));
+                }
+                self.set_status(format!("已加入局域网服务（{ip}/24）"), false);
             }
             Err(e) => {
                 self.set_status(e, true);
@@ -533,9 +587,7 @@ impl OneTableApp {
 
     fn leave_room(&mut self, ctx: &egui::Context) {
         self.speedtesting_peer = None;
-        if let Some(mut v) = self.vlan.take() {
-            v.stop();
-        }
+        self.stop_vlan_async();
         let is_direct = self.active_room.as_ref().map(|r| r.is_direct).unwrap_or(false);
         if let Some(p2p) = self.p2p.take() {
             if is_direct {
@@ -762,9 +814,7 @@ impl OneTableApp {
                     }
                 }
                 SignalEvent::Kicked(reason) => {
-                    if let Some(mut v) = self.vlan.take() {
-                        v.stop();
-                    }
+                    self.stop_vlan_async();
                     if let Some(p2p) = self.p2p.take() {
                         p2p.cmd(KernelCmd::Stop);
                     }
@@ -798,9 +848,7 @@ impl OneTableApp {
                     self.set_status(msg, true);
                 }
                 SignalEvent::Disconnected(reason) => {
-                    if let Some(mut v) = self.vlan.take() {
-                        v.stop();
-                    }
+                    self.stop_vlan_async();
                     if let Some(p2p) = self.p2p.take() {
                         p2p.cmd(KernelCmd::Stop);
                     }
@@ -1182,7 +1230,6 @@ impl OneTableApp {
                         {
                             self.server_url = self.config.server_url.clone();
                             self.page = Page::Settings;
-                            Self::resize_viewport(ctx, SETTINGS_SIZE);
                         }
                         if show_settings && has_update {
                             let btn = egui::Button::new(
@@ -2078,17 +2125,20 @@ impl OneTableApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let vlan_on = self.vlan.is_some();
-                    let vlan_label = if vlan_on {
+                    let vlan_busy = self.vlan_connecting;
+                    let vlan_label = if vlan_busy {
+                        "连接中…"
+                    } else if vlan_on {
                         "退出局域网服务"
                     } else {
                         "加入局域网服务"
                     };
                     if ui
-                        .add(egui::Button::new(vlan_label).small())
+                        .add_enabled(!vlan_busy, egui::Button::new(vlan_label).small())
                         .on_hover_text("开启/关闭本机 WinTun 虚拟网卡（10.88.0.x/24，需管理员权限）")
                         .clicked()
                     {
-                        self.toggle_vlan();
+                        self.toggle_vlan(ctx);
                     }
                     if ui
                         .add(egui::Button::new("本地测速 ↗").small())
@@ -2457,31 +2507,53 @@ impl OneTableApp {
                                                                     .color(nat_color),
                                                             ),
                                                         );
-                                                        let peer_vlan = if *is_me {
-                                                            self.vlan.is_some()
+                                                        let (vlan_text, vlan_color) = if *is_me {
+                                                            if self.vlan_connecting {
+                                                                (
+                                                                    "连接中",
+                                                                    egui::Color32::from_rgb(
+                                                                        217, 119, 6,
+                                                                    ),
+                                                                )
+                                                            } else if self.vlan.is_some() {
+                                                                (
+                                                                    "已加入",
+                                                                    egui::Color32::from_rgb(
+                                                                        22, 163, 74,
+                                                                    ),
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    "未加入",
+                                                                    egui::Color32::from_rgb(
+                                                                        161, 161, 170,
+                                                                    ),
+                                                                )
+                                                            }
+                                                        } else if pstat
+                                                            .map(|s| s.vlan_joined)
+                                                            .unwrap_or(false)
+                                                        {
+                                                            (
+                                                                "已加入",
+                                                                egui::Color32::from_rgb(
+                                                                    22, 163, 74,
+                                                                ),
+                                                            )
                                                         } else {
-                                                            pstat
-                                                                .map(|s| s.vlan_joined)
-                                                                .unwrap_or(false)
+                                                            (
+                                                                "未加入",
+                                                                egui::Color32::from_rgb(
+                                                                    161, 161, 170,
+                                                                ),
+                                                            )
                                                         };
                                                         ui.add_sized(
                                                             [COL_VLAN_W, 20.0],
                                                             egui::Label::new(
-                                                                egui::RichText::new(if peer_vlan {
-                                                                    "已加入"
-                                                                } else {
-                                                                    "未加入"
-                                                                })
-                                                                .size(11.0)
-                                                                .color(if peer_vlan {
-                                                                    egui::Color32::from_rgb(
-                                                                        22, 163, 74,
-                                                                    )
-                                                                } else {
-                                                                    egui::Color32::from_rgb(
-                                                                        161, 161, 170,
-                                                                    )
-                                                                }),
+                                                                egui::RichText::new(vlan_text)
+                                                                    .size(11.0)
+                                                                    .color(vlan_color),
                                                             ),
                                                         );
                                                         ui.add_sized(
@@ -2755,8 +2827,6 @@ impl OneTableApp {
         let mut export_logs_clicked = false;
         let mut check_clicked = false;
         let mut install_clicked = false;
-        let mut toggle_admin_clicked = false;
-        let always_admin = is_always_run_as_admin();
 
         egui::CentralPanel::default()
             .frame(
@@ -2934,66 +3004,9 @@ impl OneTableApp {
                             },
                         );
                     });
-                ui.add_space(12.0);
-
-                // Card 4: Always Run as Administrator (HKCU AppCompatFlags\Layers)
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(247, 247, 248))
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("启动权限")
-                                .size(12.5)
-                                .strong()
-                                .color(egui::Color32::from_rgb(24, 24, 27)),
-                        );
-                        ui.add_space(2.0);
-                        ui.label(
-                            egui::RichText::new(if always_admin {
-                                "已开启：双击启动时自动以管理员身份运行"
-                            } else {
-                                "开启虚拟局域网（WinTun）需要管理员权限"
-                            })
-                            .size(11.0)
-                            .color(if always_admin {
-                                egui::Color32::from_rgb(22, 163, 74)
-                            } else {
-                                egui::Color32::from_rgb(113, 113, 122)
-                            }),
-                        );
-                        ui.add_space(8.0);
-                        let label = if always_admin {
-                            "取消常为管理员打开"
-                        } else {
-                            "将软件设置为常为管理员打开"
-                        };
-                        if ui
-                            .add_sized([inner_w, ROW_H], egui::Button::new(label))
-                            .clicked()
-                        {
-                            toggle_admin_clicked = true;
-                        }
-                    });
             });
 
-        if toggle_admin_clicked {
-            let next = !always_admin;
-            match set_always_run_as_admin(next) {
-                Ok(()) => {
-                    let msg = if next {
-                        "已设置为常为管理员打开（下次启动生效）"
-                    } else {
-                        "已取消常为管理员打开"
-                    };
-                    logger::info("settings", msg);
-                    self.set_status(msg, false);
-                }
-                Err(e) => {
-                    self.set_status(e, true);
-                }
-            }
-        } else if check_clicked {
+        if check_clicked {
             self.trigger_check_update(ctx);
         } else if install_clicked {
             self.trigger_install_update(ctx);
@@ -3021,6 +3034,7 @@ impl eframe::App for OneTableApp {
             }
         }
         self.poll_signal_and_kernel(ctx);
+        self.poll_vlan();
         self.poll_updater(ctx);
         self.poll_lobby();
         match self.page {
@@ -3029,6 +3043,30 @@ impl eframe::App for OneTableApp {
             Page::Lobby => self.render_lobby(ctx),
             Page::OnlineRoom { is_host } => self.render_online_room(ctx, is_host),
             Page::InRoom => self.render_in_room(ctx),
+        }
+        if self.show_admin_modal {
+            egui::Window::new("需要管理员权限")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .fixed_size([300.0, 110.0])
+                .show(ctx, |ui| {
+                    ui.add_space(6.0);
+                    ui.label("开启局域网服务（WinTun 虚拟网卡）需要管理员权限。");
+                    ui.label(
+                        egui::RichText::new("请关闭软件后，右键选择「以管理员身份运行」再试。")
+                            .color(egui::Color32::from_rgb(82, 82, 91)),
+                    );
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_sized([72.0, 26.0], egui::Button::new("知道了")).clicked() {
+                            self.show_admin_modal = false;
+                        }
+                    });
+                });
+        }
+        if self.vlan_connecting {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
     }
 
@@ -3068,75 +3106,22 @@ fn apply_compact_style(ctx: &egui::Context) {
 }
 
 #[cfg(windows)]
-const APP_COMPAT_LAYERS_KEY: &str =
-    r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
-
-#[cfg(windows)]
-fn is_always_run_as_admin() -> bool {
+fn is_running_as_admin() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let exe_str = exe.to_string_lossy();
-    let Ok(out) = std::process::Command::new("reg")
-        .args(["query", APP_COMPAT_LAYERS_KEY, "/v", &exe_str])
+    std::process::Command::new("net")
+        .arg("session")
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.to_ascii_uppercase().contains("RUNASADMIN")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 #[cfg(not(windows))]
-fn is_always_run_as_admin() -> bool {
+fn is_running_as_admin() -> bool {
     false
-}
-
-#[cfg(windows)]
-fn set_always_run_as_admin(enable: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
-    let exe_str = exe.to_string_lossy();
-    let mut cmd = std::process::Command::new("reg");
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    if enable {
-        cmd.args([
-            "add",
-            APP_COMPAT_LAYERS_KEY,
-            "/v",
-            &exe_str,
-            "/t",
-            "REG_SZ",
-            "/d",
-            "~ RUNASADMIN",
-            "/f",
-        ]);
-    } else {
-        cmd.args(["delete", APP_COMPAT_LAYERS_KEY, "/v", &exe_str, "/f"]);
-    }
-    let out = cmd.output().map_err(|e| format!("调用 reg.exe 失败：{e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
-            "修改管理员启动设置失败".to_string()
-        } else {
-            format!("修改管理员启动设置失败：{err}")
-        })
-    }
-}
-
-#[cfg(not(windows))]
-fn set_always_run_as_admin(_enable: bool) -> Result<(), String> {
-    Err("仅支持 Windows".to_string())
 }
 
 fn install_chinese_font(ctx: &egui::Context) {
