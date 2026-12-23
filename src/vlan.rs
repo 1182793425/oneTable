@@ -34,6 +34,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub const VLAN_MAGIC: &[u8; 4] = b"OTVL";
 pub const VLAN_ADAPTER_NAME: &str = "oneTable";
+pub const VLAN_FIREWALL_RULE: &str = "oneTable VLAN Allow";
 pub const VLAN_MTU: u32 = 1240;
 pub const TCP_MSS_LIMIT: u16 = 1200;
 const WINTUN_DL_URL: &str = "https://121.36.250.174:8080/dl/wintun.dll";
@@ -48,8 +49,11 @@ pub struct VlanSession {
     pub local_ip: Ipv4Addr,
     pub routes: VlanRouteTable,
     stop_flag: Arc<AtomicBool>,
+    stopped: AtomicBool,
     #[cfg(windows)]
-    adapter_session: Arc<wintun::Session>,
+    adapter_session: Option<Arc<wintun::Session>>,
+    #[cfg(windows)]
+    adapter: Option<Arc<wintun::Adapter>>,
 }
 
 impl VlanSession {
@@ -90,6 +94,7 @@ impl VlanSession {
             );
 
             configure_adapter_ip_and_mtu(VLAN_ADAPTER_NAME, local_ip, VLAN_MTU)?;
+            configure_adapter_firewall(VLAN_ADAPTER_NAME);
 
             let routes = Arc::new(RwLock::new(initial_routes));
             let stop_flag = Arc::new(AtomicBool::new(false));
@@ -150,13 +155,15 @@ impl VlanSession {
 
             logger::info(
                 "vlan",
-                format!("WinTun 虚拟网卡已开启：{local_ip}/24 MTU={VLAN_MTU}"),
+                format!("WinTun 虚拟网卡已开启：{local_ip}/24 MTU={VLAN_MTU}（已自动放行专用防火墙规则）"),
             );
             Ok(Self {
                 local_ip,
                 routes,
                 stop_flag,
-                adapter_session: session,
+                stopped: AtomicBool::new(false),
+                adapter_session: Some(session),
+                adapter: Some(adapter),
             })
         }
     }
@@ -174,10 +181,12 @@ impl VlanSession {
             if ip_packet.len() < 20 || (ip_packet[0] >> 4) != 4 {
                 return;
             }
-            if let Ok(mut buf) = self.adapter_session.allocate_send_packet(ip_packet.len() as u16) {
-                buf.bytes_mut().copy_from_slice(ip_packet);
-                clamp_tcp_mss_in_place(buf.bytes_mut(), TCP_MSS_LIMIT);
-                self.adapter_session.send_packet(buf);
+            if let Some(sess) = &self.adapter_session {
+                if let Ok(mut buf) = sess.allocate_send_packet(ip_packet.len() as u16) {
+                    buf.bytes_mut().copy_from_slice(ip_packet);
+                    clamp_tcp_mss_in_place(buf.bytes_mut(), TCP_MSS_LIMIT);
+                    sess.send_packet(buf);
+                }
             }
         }
         #[cfg(not(windows))]
@@ -186,13 +195,25 @@ impl VlanSession {
         }
     }
 
-    pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+    pub fn stop(&mut self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            let _ = self.adapter_session.shutdown();
+            // Shutdown ring session first, then drop both session & adapter handles so
+            // WinTun immediately removes the ephemeral `oneTable` virtual adapter.
+            if let Some(sess) = self.adapter_session.take() {
+                let _ = sess.shutdown();
+                drop(sess);
+            }
+            if let Some(ad) = self.adapter.take() {
+                drop(ad);
+            }
+            remove_adapter_firewall();
         }
-        logger::info("vlan", "WinTun 虚拟网卡已关闭");
+        logger::info("vlan", "WinTun 虚拟网卡及防火墙规则已清理关闭");
     }
 }
 
@@ -278,6 +299,62 @@ fn configure_adapter_ip_and_mtu(name: &str, ip: Ipv4Addr, mtu: u32) -> Result<()
         .output();
 
     Ok(())
+}
+
+/// Switches ONLY the `oneTable` virtual interface to `Private` profile and adds a single
+/// interface-scoped inbound allow rule so Ping and LAN game discovery work without touching
+/// any physical Wi-Fi/Ethernet adapter or global firewall profile.
+#[cfg(windows)]
+fn configure_adapter_firewall(name: &str) {
+    let _ = hidden_cmd("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Set-NetConnectionProfile -InterfaceAlias '{name}' -NetworkCategory Private -ErrorAction SilentlyContinue"
+            ),
+        ])
+        .output();
+
+    // Remove any stale rule first so repeated toggles stay idempotent.
+    remove_adapter_firewall();
+
+    let st = hidden_cmd("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={VLAN_FIREWALL_RULE}"),
+            "dir=in",
+            "action=allow",
+            &format!("interface={name}"),
+            "profile=any",
+        ])
+        .output();
+
+    match st {
+        Ok(out) if out.status.success() => {
+            logger::info("vlan", format!("已添加专用防火墙放行规则：{VLAN_FIREWALL_RULE}"));
+        }
+        _ => {
+            logger::warn("vlan", "添加虚拟网卡防火墙放行规则失败（可能需要管理员权限）");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_adapter_firewall() {
+    let _ = hidden_cmd("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={VLAN_FIREWALL_RULE}"),
+        ])
+        .output();
 }
 
 /// Limits broadcast/multicast discovery packets to max 10 packets/sec per `(dst_ip, dst_port)`

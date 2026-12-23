@@ -343,7 +343,7 @@ impl OneTableApp {
             None
         };
 
-        if let Some(v) = self.vlan.take() {
+        if let Some(mut v) = self.vlan.take() {
             v.stop();
         }
         if let Some(p2p) = self.p2p.take() {
@@ -474,6 +474,7 @@ impl OneTableApp {
             logger::info("direct", format!("添加直连成员：{name}"));
             self.set_status(format!("已添加 {name}，正在探测通道…"), false);
         }
+        self.sync_vlan_routes();
     }
 
     fn sync_vlan_routes(&self) {
@@ -493,12 +494,12 @@ impl OneTableApp {
     }
 
     fn toggle_vlan(&mut self) {
-        if let Some(v) = self.vlan.take() {
+        if let Some(mut v) = self.vlan.take() {
             v.stop();
             if let Some(p2p) = &self.p2p {
                 p2p.cmd(KernelCmd::SetVlanJoined(false));
             }
-            self.set_status("已退出局域网服务", false);
+            self.set_status("已退出局域网服务，虚拟网卡已删除", false);
             return;
         }
         let (Some(p2p), Some(room)) = (&self.p2p, &self.active_room) else {
@@ -531,7 +532,7 @@ impl OneTableApp {
 
     fn leave_room(&mut self, ctx: &egui::Context) {
         self.speedtesting_peer = None;
-        if let Some(v) = self.vlan.take() {
+        if let Some(mut v) = self.vlan.take() {
             v.stop();
         }
         let is_direct = self.active_room.as_ref().map(|r| r.is_direct).unwrap_or(false);
@@ -760,7 +761,7 @@ impl OneTableApp {
                     }
                 }
                 SignalEvent::Kicked(reason) => {
-                    if let Some(v) = self.vlan.take() {
+                    if let Some(mut v) = self.vlan.take() {
                         v.stop();
                     }
                     if let Some(p2p) = self.p2p.take() {
@@ -796,7 +797,7 @@ impl OneTableApp {
                     self.set_status(msg, true);
                 }
                 SignalEvent::Disconnected(reason) => {
-                    if let Some(v) = self.vlan.take() {
+                    if let Some(mut v) = self.vlan.take() {
                         v.stop();
                     }
                     if let Some(p2p) = self.p2p.take() {
@@ -2971,7 +2972,7 @@ impl eframe::App for OneTableApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(v) = self.vlan.take() {
+        if let Some(mut v) = self.vlan.take() {
             v.stop();
         }
         // Save last window position for next launch.
