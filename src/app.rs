@@ -1850,7 +1850,7 @@ impl OneTableApp {
                 });
         } else {
             egui::TopBottomPanel::top("direct_info_bar")
-                .exact_height(68.0)
+                .resizable(false)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
@@ -1887,7 +1887,7 @@ impl OneTableApp {
                         },
                     );
 
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(total_w, 24.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -2780,6 +2780,7 @@ impl eframe::App for OneTableApp {
 fn apply_compact_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::light();
+    style.visuals.panel_fill = egui::Color32::WHITE;
     style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
     style.visuals.window_stroke = egui::Stroke::NONE;
     style.visuals.window_corner_radius = egui::CornerRadius::same(2);
