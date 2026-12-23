@@ -35,6 +35,7 @@ use crate::{
 
 const UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
 const CHAT_MAGIC: &[u8; 4] = b"OTCH";
+const CHAT_SYNC_MAGIC: &[u8; 4] = b"OTCS";
 const SPEEDTEST_MAGIC: &[u8; 4] = b"OTST";
 const SPEEDTEST_PROBES: u32 = 20;
 const SPEEDTEST_PAYLOAD_LEN: usize = 1360;
@@ -84,6 +85,10 @@ pub enum KernelCmd {
     RefreshCandidates,
     RunSpeedtest(String),
     BroadcastChat(String),
+    SendChatSync {
+        peer_id: String,
+        json: String,
+    },
     Stop,
 }
 
@@ -150,6 +155,10 @@ pub enum KernelEvent {
     ChatReceived {
         from_peer_id: String,
         text: String,
+    },
+    ChatSyncReceived {
+        from_peer_id: String,
+        json: String,
     },
 }
 
@@ -574,6 +583,23 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     )
                                     .await;
                                 }
+                            }
+                            KernelCmd::SendChatSync { peer_id, json } => {
+                                let mut payload = Vec::with_capacity(4 + json.len());
+                                payload.extend_from_slice(CHAT_SYNC_MAGIC);
+                                payload.extend_from_slice(json.as_bytes());
+                                let now = Instant::now();
+                                send_speedtest_pkt(
+                                    &sock_v4,
+                                    sock_v6.as_ref(),
+                                    &mut peers,
+                                    &self_peer_id,
+                                    &peer_id,
+                                    0,
+                                    payload,
+                                    now,
+                                )
+                                .await;
                             }
                             KernelCmd::Stop => {
                                 logger::info("kernel", "内核已停止");
@@ -1169,6 +1195,15 @@ async fn handle_incoming_frame(
                     emit(KernelEvent::ChatReceived {
                         from_peer_id: frame.src,
                         text,
+                    });
+                }
+                return;
+            }
+            if frame.payload.len() > 4 && &frame.payload[0..4] == CHAT_SYNC_MAGIC {
+                if let Ok(json) = String::from_utf8(frame.payload[4..].to_vec()) {
+                    emit(KernelEvent::ChatSyncReceived {
+                        from_peer_id: frame.src,
+                        json,
                     });
                 }
                 return;

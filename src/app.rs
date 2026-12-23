@@ -53,12 +53,32 @@ struct PeerLinkStatus {
     stats: TransferSnapshot,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ChatMessage {
+    id: String,
+    ts: u64,
     time: String,
+    sender_id: String,
     sender: String,
     text: String,
-    is_me: bool,
+}
+
+impl ChatMessage {
+    fn new(sender_id: String, sender: String, text: String) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let ts = (nanos / 1_000_000_000) as u64;
+        Self {
+            id: format!("{sender_id}:{:x}", nanos),
+            ts,
+            time: now_hms(),
+            sender_id,
+            sender,
+            text,
+        }
+    }
 }
 
 struct ActiveRoom {
@@ -708,6 +728,25 @@ impl OneTableApp {
                             },
                         );
                         if alive && !was_alive {
+                            // Auto-sync recent chat history to newly connected / rejoined peer (P2P, zero server changes)
+                            if !room.chat_messages.is_empty() {
+                                let recent: Vec<ChatMessage> = room
+                                    .chat_messages
+                                    .iter()
+                                    .rev()
+                                    .take(40)
+                                    .rev()
+                                    .cloned()
+                                    .collect();
+                                if let Ok(json) = serde_json::to_string(&recent) {
+                                    if let Some(p2p) = &self.p2p {
+                                        let _ = p2p.cmd_tx.send(KernelCmd::SendChatSync {
+                                            peer_id: peer_id.clone(),
+                                            json,
+                                        });
+                                    }
+                                }
+                            }
                             let name = room
                                 .peers
                                 .iter()
@@ -766,19 +805,43 @@ impl OneTableApp {
                             .find(|p| p.identity.peer_id == from_peer_id)
                             .map(|p| p.identity.display_name.clone())
                             .unwrap_or_else(|| "成员".to_string());
-                        room.chat_messages.push(ChatMessage {
-                            time: now_hms(),
-                            sender,
-                            text,
-                            is_me: false,
-                        });
-                        if room.chat_messages.len() > 200 {
-                            let drop_n = room.chat_messages.len() - 200;
-                            room.chat_messages.drain(0..drop_n);
+                        // Support both JSON ChatMessage (new) and plain UTF-8 text (legacy fallback)
+                        let msg = serde_json::from_str::<ChatMessage>(&text)
+                            .unwrap_or_else(|_| ChatMessage::new(from_peer_id, sender, text));
+                        if !room.chat_messages.iter().any(|m| m.id == msg.id) {
+                            room.chat_messages.push(msg);
+                            room.chat_messages.sort_by_key(|m| m.ts);
+                            if room.chat_messages.len() > 200 {
+                                let drop_n = room.chat_messages.len() - 200;
+                                room.chat_messages.drain(0..drop_n);
+                            }
+                            if self.room_tab != RoomTab::Chat {
+                                self.unread_chat += 1;
+                            }
                         }
                     }
-                    if self.room_tab != RoomTab::Chat {
-                        self.unread_chat += 1;
+                }
+                KernelEvent::ChatSyncReceived { json, .. } => {
+                    if let Ok(incoming) = serde_json::from_str::<Vec<ChatMessage>>(&json) {
+                        if let Some(room) = &mut self.active_room {
+                            let mut added = 0usize;
+                            for m in incoming {
+                                if !room.chat_messages.iter().any(|x| x.id == m.id) {
+                                    room.chat_messages.push(m);
+                                    added += 1;
+                                }
+                            }
+                            if added > 0 {
+                                room.chat_messages.sort_by_key(|m| m.ts);
+                                if room.chat_messages.len() > 200 {
+                                    let drop_n = room.chat_messages.len() - 200;
+                                    room.chat_messages.drain(0..drop_n);
+                                }
+                                if self.room_tab != RoomTab::Chat {
+                                    self.unread_chat += added;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2175,54 +2238,57 @@ impl OneTableApp {
                         .as_ref()
                         .map(|r| r.chat_messages.clone())
                         .unwrap_or_default();
-                    let chat_h = (ui.available_height() - ROW_H - 10.0).max(120.0);
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(247, 247, 248))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(10, 8))
+
+                    let input_area_h = ROW_H + 8.0;
+                    let scroll_h = (ui.available_height() - input_area_h).max(100.0);
+
+                    // Top: flat, bubble-free plain text conversation stream
+                    egui::ScrollArea::vertical()
+                        .id_salt("chat_scroll")
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
                         .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("chat_scroll")
-                                .stick_to_bottom(true)
-                                .max_height(chat_h)
-                                .min_scrolled_height(chat_h)
-                                .show(ui, |ui| {
-                                    if chat_msgs.is_empty() {
+                            if chat_msgs.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("暂无消息")
+                                        .size(11.5)
+                                        .color(egui::Color32::GRAY),
+                                );
+                            } else {
+                                for m in &chat_msgs {
+                                    let is_self = m.sender_id == my_id;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
                                         ui.label(
-                                            egui::RichText::new("暂无消息，直接发送文字即可")
-                                                .size(11.5)
-                                                .color(egui::Color32::GRAY),
+                                            egui::RichText::new(&m.time)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(161, 161, 170)),
                                         );
-                                    } else {
-                                        for m in &chat_msgs {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(&m.time)
-                                                        .size(10.5)
-                                                        .monospace()
-                                                        .color(egui::Color32::GRAY),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format!("{}:", m.sender))
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(if m.is_me {
-                                                            egui::Color32::from_rgb(37, 99, 235)
-                                                        } else {
-                                                            egui::Color32::from_rgb(24, 24, 27)
-                                                        }),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(&m.text)
-                                                        .size(12.0)
-                                                        .color(egui::Color32::from_rgb(39, 39, 42)),
-                                                );
-                                            });
-                                        }
-                                    }
-                                });
+                                        ui.label(
+                                            egui::RichText::new(format!("{}：", m.sender))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(if is_self {
+                                                    egui::Color32::from_rgb(37, 99, 235)
+                                                } else {
+                                                    egui::Color32::from_rgb(24, 24, 27)
+                                                }),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&m.text)
+                                                .size(12.0)
+                                                .color(egui::Color32::from_rgb(39, 39, 42)),
+                                        );
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                            }
                         });
 
+                    // Pinned at the very bottom: flat single-line input + Send button
                     ui.add_space(6.0);
                     let gap = ui.spacing().item_spacing.x;
                     let total_w = ui.available_width();
@@ -2258,16 +2324,18 @@ impl OneTableApp {
         if send_chat_clicked {
             let text = self.chat_input.trim().to_string();
             if !text.is_empty() {
-                if let Some(p2p) = &self.p2p {
-                    let _ = p2p.cmd_tx.send(KernelCmd::BroadcastChat(text.clone()));
+                let msg = ChatMessage::new(my_id, my_name, text);
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if let Some(p2p) = &self.p2p {
+                        let _ = p2p.cmd_tx.send(KernelCmd::BroadcastChat(json));
+                    }
                 }
                 if let Some(room) = &mut self.active_room {
-                    room.chat_messages.push(ChatMessage {
-                        time: now_hms(),
-                        sender: my_name,
-                        text,
-                        is_me: true,
-                    });
+                    room.chat_messages.push(msg);
+                    if room.chat_messages.len() > 200 {
+                        let drop_n = room.chat_messages.len() - 200;
+                        room.chat_messages.drain(0..drop_n);
+                    }
                 }
                 self.chat_input.clear();
             }
