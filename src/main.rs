@@ -4,7 +4,6 @@ mod app;
 mod config;
 mod direct;
 mod kernel;
-mod local_speed;
 mod logger;
 mod signal;
 mod updater;
