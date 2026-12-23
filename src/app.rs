@@ -1265,7 +1265,7 @@ impl OneTableApp {
         show_back: bool,
         show_settings: bool,
     ) {
-        let mut do_check_update = false;
+        let do_check_update = false;
         let mut do_install_update = false;
         let has_update = self.available_update.is_some();
         let checking = self.update_checking;
@@ -2122,12 +2122,33 @@ impl OneTableApp {
                             .unwrap_or("—");
                         let pstat = status_snapshot.get(pid);
                         let is_alive = *is_me || pstat.map(|s| s.mode != LinkMode::Probing).unwrap_or(false);
-                        let (rtt_label, rtt_color, rtt_tip) = if *is_me {
+                        let (rtt_label, rtt_color, row_tip) = if *is_me {
                             let label = if has_local_v6 {
                                 format!("{} · IPv6", local_nat.label_zh())
                             } else {
                                 local_nat.label_zh().to_string()
                             };
+                            let mut lines = vec![
+                                format!("虚拟 IP：{vip}"),
+                                format!("NAT 类型：{}", local_nat.label_zh()),
+                                format!(
+                                    "公网 IPv6：{}",
+                                    if has_local_v6 { "已启用" } else { "未检测到" }
+                                ),
+                            ];
+                            if !peer.candidates.is_empty() {
+                                lines.push("本机候选地址：".to_string());
+                                for c in &peer.candidates {
+                                    let kind_zh = match c.kind.as_str() {
+                                        "lan" => "局域网",
+                                        "ipv6" => "IPv6",
+                                        "srflx" => "公网",
+                                        other => other,
+                                    };
+                                    lines.push(format!("  [{kind_zh}] {}", c.addr));
+                                }
+                            }
+                            lines.push("优先级：局域网 → IPv6 → IPv4 P2P → 好友中继".to_string());
                             (
                                 label,
                                 match (local_nat, has_local_v6) {
@@ -2139,32 +2160,41 @@ impl OneTableApp {
                                     }
                                     (NatKind::Unknown, false) => egui::Color32::GRAY,
                                 },
-                                Some(
-                                    "选路优先级：局域网 → IPv6 → IPv4 P2P 打洞 → 好友中继\n（双锥形 NAT 或双公网 IPv6 均可直连）"
-                                        .to_string(),
-                                ),
+                                lines.join("\n"),
                             )
                         } else if let Some(s) = pstat {
-                            let tip = if s.stats.relay_forwarded_total > 0 {
-                                format!(
-                                    "{}\n↑ {}  ↓ {}\n累计 ↑ {}  ↓ {}\n转发 {}",
-                                    s.endpoint.as_deref().unwrap_or("—"),
-                                    kernel::format_rate(s.stats.tx_bps),
-                                    kernel::format_rate(s.stats.rx_bps),
-                                    kernel::format_bytes(s.stats.tx_total),
-                                    kernel::format_bytes(s.stats.rx_total),
-                                    kernel::format_bytes(s.stats.relay_forwarded_total),
-                                )
-                            } else {
-                                format!(
-                                    "{}\n↑ {}  ↓ {}\n累计 ↑ {}  ↓ {}",
-                                    s.endpoint.as_deref().unwrap_or("—"),
-                                    kernel::format_rate(s.stats.tx_bps),
-                                    kernel::format_rate(s.stats.rx_bps),
-                                    kernel::format_bytes(s.stats.tx_total),
-                                    kernel::format_bytes(s.stats.rx_total),
-                                )
+                            let mode_zh = match &s.mode {
+                                LinkMode::Direct { channel: ChannelKind::Lan } => "局域网直连（IPv4 私网）",
+                                LinkMode::Direct { channel: ChannelKind::Ipv6 } => "IPv6 端到端直连",
+                                LinkMode::Direct { channel: ChannelKind::P2p } => "IPv4 P2P 打洞直连",
+                                LinkMode::Relay { .. } => "好友中继转发",
+                                LinkMode::Probing => "正在并行探测通道…",
                             };
+                            let peer_nat_zh = match peer.network.nat_type.as_str() {
+                                "full_cone" | "cone" => "锥形 NAT",
+                                "symmetric" => "对称型 NAT",
+                                _ => "未知",
+                            };
+                            let rtt_str = s
+                                .rtt_ms
+                                .map(|m| format!("{m} ms"))
+                                .unwrap_or_else(|| "—".to_string());
+                            let mut tip = format!(
+                                "连接方式：{mode_zh}\n对端地址：{}\n当前延迟：{rtt_str}\n虚拟 IP：{vip}\n对方网络：{peer_nat_zh} · IPv6 {}\n候选数量：{} 个\n实时速率：↑ {}  ↓ {}\n累计流量：↑ {}  ↓ {}",
+                                s.endpoint.as_deref().unwrap_or("—"),
+                                if peer.network.has_ipv6 { "有" } else { "无" },
+                                peer.candidates.len(),
+                                kernel::format_rate(s.stats.tx_bps),
+                                kernel::format_rate(s.stats.rx_bps),
+                                kernel::format_bytes(s.stats.tx_total),
+                                kernel::format_bytes(s.stats.rx_total),
+                            );
+                            if s.stats.relay_forwarded_total > 0 {
+                                tip.push_str(&format!(
+                                    "\n中继转发：{}",
+                                    kernel::format_bytes(s.stats.relay_forwarded_total)
+                                ));
+                            }
                             match (&s.mode, s.rtt_ms) {
                                 (LinkMode::Direct { channel }, Some(ms)) => {
                                     let color = if ms < 30 {
@@ -2179,26 +2209,30 @@ impl OneTableApp {
                                         ChannelKind::Ipv6 => "IPv6",
                                         ChannelKind::P2p => "P2P",
                                     };
-                                    (format!("{ch} {ms} ms"), color, Some(tip))
+                                    (format!("{ch} {ms} ms"), color, tip)
                                 }
                                 (LinkMode::Relay { .. }, Some(ms)) => (
                                     format!("中继 {ms} ms"),
                                     egui::Color32::from_rgb(15, 118, 110),
-                                    Some(tip),
+                                    tip,
                                 ),
                                 (LinkMode::Relay { .. }, None) => (
                                     "中继已连".to_string(),
                                     egui::Color32::from_rgb(15, 118, 110),
-                                    Some(tip),
+                                    tip,
                                 ),
                                 _ => (
                                     "探测中…".to_string(),
                                     egui::Color32::from_rgb(217, 119, 6),
-                                    Some(tip),
+                                    tip,
                                 ),
                             }
                         } else {
-                            ("探测中…".to_string(), egui::Color32::from_rgb(217, 119, 6), None)
+                            let tip = format!(
+                                "连接方式：正在并行探测通道…\n虚拟 IP：{vip}\n候选数量：{} 个",
+                                peer.candidates.len()
+                            );
+                            ("探测中…".to_string(), egui::Color32::from_rgb(217, 119, 6), tip)
                         };
                         let dot_color = if is_alive {
                             egui::Color32::from_rgb(22, 163, 74)
@@ -2297,7 +2331,7 @@ impl OneTableApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let rtt_resp = ui.add_sized(
+                                                ui.add_sized(
                                                     [108.0, 20.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(&rtt_label)
@@ -2306,9 +2340,6 @@ impl OneTableApp {
                                                             .color(rtt_color),
                                                     ),
                                                 );
-                                                if let Some(tip) = rtt_tip {
-                                                    rtt_resp.on_hover_text(tip);
-                                                }
                                                 ui.add_sized(
                                                     [82.0, 20.0],
                                                     egui::Label::new(
@@ -2324,7 +2355,8 @@ impl OneTableApp {
                                 );
                             })
                             .response
-                            .interact(egui::Sense::click());
+                            .interact(egui::Sense::click())
+                            .on_hover_text(row_tip);
                         if !*is_me {
                             row_resp.context_menu(|ui| {
                                 if sharing_ids.iter().any(|id| id == pid)
