@@ -9,6 +9,7 @@ use crate::{
         self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind,
         SpeedtestResult, TransferSnapshot,
     },
+    local_speed::{self, LocalSpeedResult},
     logger,
     signal::{
         self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle,
@@ -22,7 +23,7 @@ const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [400.0, 390.0];
-const ROOM_SIZE: [f32; 2] = [460.0, 480.0];
+const ROOM_SIZE: [f32; 2] = [510.0, 480.0];
 const LOBBY_SIZE: [f32; 2] = [460.0, 460.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,11 @@ pub struct OneTableApp {
     update_downloading: bool,
     available_update: Option<RemoteVersionInfo>,
 
+    // Local baseline Internet speedtest
+    local_testing: bool,
+    local_speed_rx: Option<Receiver<Result<LocalSpeedResult, String>>>,
+    last_local_speed: Option<LocalSpeedResult>,
+
     status_text: String,
     status_is_error: bool,
 }
@@ -120,6 +126,9 @@ impl OneTableApp {
             update_checking: false,
             update_downloading: false,
             available_update: None,
+            local_testing: false,
+            local_speed_rx: None,
+            last_local_speed: None,
             status_text: "就绪".to_string(),
             status_is_error: false,
         }
@@ -787,6 +796,37 @@ impl OneTableApp {
         self.update_downloading = true;
         self.set_status("正在下载更新…", false);
         self.updater = Some(updater::download_and_install(url, ctx.clone()));
+    }
+
+    fn start_local_speedtest(&mut self, ctx: &egui::Context) {
+        if self.local_testing {
+            return;
+        }
+        self.local_testing = true;
+        self.set_status("正在检测本地公网上传/下载速度…", false);
+        self.local_speed_rx = Some(local_speed::run_local_speedtest(ctx.clone()));
+    }
+
+    fn poll_local_speed(&mut self) {
+        let Some(rx) = &self.local_speed_rx else {
+            return;
+        };
+        if let Ok(res) = rx.try_recv() {
+            self.local_testing = false;
+            self.local_speed_rx = None;
+            match res {
+                Ok(r) => {
+                    let msg = format!(
+                        "本地公网测速：↓ {:.1} Mbps · ↑ {:.1} Mbps",
+                        r.down_mbps, r.up_mbps
+                    );
+                    logger::info("local_speed", &msg);
+                    self.last_local_speed = Some(r);
+                    self.set_status(msg, false);
+                }
+                Err(e) => self.set_status(e, true),
+            }
+        }
     }
 
     fn open_lobby(&mut self, ctx: &egui::Context) {
@@ -1544,6 +1584,7 @@ impl OneTableApp {
         let relay_id = room.summary.relay_peer_id.clone();
         let relay_manual = room.relay_manual;
         let first_peer_id = room.peers.first().map(|p| p.identity.peer_id.clone());
+        let _ = first_peer_id;
 
         let mut all_members: Vec<(BootstrapPeer, bool)> = vec![(room.self_peer.clone(), true)];
         for p in &room.peers {
@@ -1675,8 +1716,10 @@ impl OneTableApp {
                 });
         }
 
-        // Bottom tools bar: Speedtest + Log Export ONLY (clean connection foundation)
+        // Bottom tools bar: global actions ONLY (Local Speedtest + Log Export)
         let testing = self.speedtesting_peer.is_some();
+        let local_testing = self.local_testing;
+        let mut local_test_clicked = false;
         egui::TopBottomPanel::bottom("room_tools_bar")
             .exact_height(34.0)
             .show_separator_line(false)
@@ -1687,16 +1730,16 @@ impl OneTableApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let test_label = if testing { "测速中…" } else { "测速" };
                     if ui
                         .add_enabled(
-                            first_peer_id.is_some() && !testing,
-                            egui::Button::new(test_label).small(),
+                            !local_testing,
+                            egui::Button::new(if local_testing { "本地测速中…" } else { "本地测速" })
+                                .small(),
                         )
-                        .on_hover_text("测试延迟/抖动/丢包以及双向极限上行/下行带宽")
+                        .on_hover_text("检测本机公网基础下载与上传带宽（用于与好友 P2P 测速对比）")
                         .clicked()
                     {
-                        test_peer_id = first_peer_id.clone();
+                        local_test_clicked = true;
                     }
                     if ui
                         .add(egui::Button::new("提取日志").small())
@@ -1704,6 +1747,19 @@ impl OneTableApp {
                         .clicked()
                     {
                         export_logs_clicked = true;
+                    }
+                    if let Some(ref ls) = self.last_local_speed {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "本地 ↓{:.0}M ↑{:.0}M",
+                                    ls.down_mbps, ls.up_mbps
+                                ))
+                                .size(11.0)
+                                .monospace()
+                                .color(egui::Color32::from_rgb(82, 82, 91)),
+                            );
+                        });
                     }
                 });
             });
@@ -1848,8 +1904,34 @@ impl OneTableApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                if !*is_me {
+                                                    let is_this_testing = self
+                                                        .speedtesting_peer
+                                                        .as_deref()
+                                                        == Some(pid.as_str());
+                                                    if ui
+                                                        .add_enabled(
+                                                            !testing,
+                                                            egui::Button::new(
+                                                                egui::RichText::new(
+                                                                    if is_this_testing {
+                                                                        "…"
+                                                                    } else {
+                                                                        "测速"
+                                                                    },
+                                                                )
+                                                                .size(11.0),
+                                                            )
+                                                            .min_size(egui::vec2(40.0, 20.0)),
+                                                        )
+                                                        .on_hover_text("测试与该成员的延迟、抖动、丢包与双向带宽")
+                                                        .clicked()
+                                                    {
+                                                        test_peer_id = Some(pid.clone());
+                                                    }
+                                                }
                                                 ui.add_sized(
-                                                    [110.0, 20.0],
+                                                    [104.0, 20.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(&rtt_label)
                                                             .size(11.5)
@@ -1858,7 +1940,7 @@ impl OneTableApp {
                                                     ),
                                                 );
                                                 ui.add_sized(
-                                                    [82.0, 20.0],
+                                                    [76.0, 20.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(vip)
                                                             .size(11.5)
@@ -1917,6 +1999,9 @@ impl OneTableApp {
         }
         if let Some(target) = test_peer_id {
             self.run_speedtest_for(target);
+        }
+        if local_test_clicked {
+            self.start_local_speedtest(ctx);
         }
         if export_logs_clicked {
             self.extract_logs(ctx);
@@ -2063,6 +2148,7 @@ impl eframe::App for OneTableApp {
         self.poll_signal_and_kernel(ctx);
         self.poll_updater(ctx);
         self.poll_lobby();
+        self.poll_local_speed();
         match self.page {
             Page::Home => self.render_home(ctx),
             Page::Settings => self.render_settings(ctx),
