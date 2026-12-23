@@ -7,7 +7,7 @@ use crate::{
     direct::{self, DirectInvite},
     kernel::{
         self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind,
-        SpeedtestResult, TransferSnapshot,
+        SpeedtestResult, TrafficClass, TransferSnapshot,
     },
     logger,
     signal::{
@@ -17,6 +17,7 @@ use crate::{
     updater::{self, RemoteVersionInfo, UpdateEvent, UpdateHandle},
 };
 
+const CHAT_MAGIC: &[u8; 4] = b"OTCH";
 const ROW_H: f32 = 28.0;
 const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
@@ -882,24 +883,32 @@ impl OneTableApp {
                         self.remove_direct_peer_and_rehost(&peer_id, "心跳超时，已移出房间");
                     }
                 }
-                KernelEvent::ChatReceived { from_peer_id, text } => {
-                    if let Some(room) = &mut self.active_room {
-                        let sender = room
-                            .peers
-                            .iter()
-                            .find(|p| p.identity.peer_id == from_peer_id)
-                            .map(|p| p.identity.display_name.clone())
-                            .unwrap_or_else(|| "成员".to_string());
-                        let msg = serde_json::from_str::<ChatMessage>(&text)
-                            .unwrap_or_else(|_| ChatMessage::new(from_peer_id, sender, text));
-                        if !room.chat_messages.iter().any(|m| m.id == msg.id) {
-                            room.chat_messages.push(msg);
-                            if room.chat_messages.len() > 200 {
-                                let drop_n = room.chat_messages.len() - 200;
-                                room.chat_messages.drain(0..drop_n);
-                            }
-                            if self.room_tab != RoomTab::Chat {
-                                self.unread_chat += 1;
+                KernelEvent::DataReceived {
+                    from_peer_id,
+                    payload,
+                    ..
+                } => {
+                    if payload.len() > 4 && &payload[0..4] == CHAT_MAGIC {
+                        if let Ok(text) = String::from_utf8(payload[4..].to_vec()) {
+                            if let Some(room) = &mut self.active_room {
+                                let sender = room
+                                    .peers
+                                    .iter()
+                                    .find(|p| p.identity.peer_id == from_peer_id)
+                                    .map(|p| p.identity.display_name.clone())
+                                    .unwrap_or_else(|| "成员".to_string());
+                                let msg = serde_json::from_str::<ChatMessage>(&text)
+                                    .unwrap_or_else(|_| ChatMessage::new(from_peer_id, sender, text));
+                                if !room.chat_messages.iter().any(|m| m.id == msg.id) {
+                                    room.chat_messages.push(msg);
+                                    if room.chat_messages.len() > 200 {
+                                        let drop_n = room.chat_messages.len() - 200;
+                                        room.chat_messages.drain(0..drop_n);
+                                    }
+                                    if self.room_tab != RoomTab::Chat {
+                                        self.unread_chat += 1;
+                                    }
+                                }
                             }
                         }
                     }
@@ -2541,7 +2550,10 @@ impl OneTableApp {
                 let msg = ChatMessage::new(my_id, my_name, text);
                 if let Ok(json) = serde_json::to_string(&msg) {
                     if let Some(p2p) = &self.p2p {
-                        let _ = p2p.cmd_tx.send(KernelCmd::BroadcastChat(json));
+                        let mut payload = Vec::with_capacity(4 + json.len());
+                        payload.extend_from_slice(CHAT_MAGIC);
+                        payload.extend_from_slice(json.as_bytes());
+                        p2p.broadcast(TrafficClass::Realtime, payload);
                     }
                 }
                 if let Some(room) = &mut self.active_room {

@@ -27,6 +27,10 @@ use tokio::{
 use crate::{
     kernel::{
         frame::{Frame, FrameKind, TrafficClass},
+        multipath::{
+            chunk_payload, select_multipath_routes, MultipathReassembler, CHUNK_PAYLOAD_MAX,
+            FLAG_MULTIPATH,
+        },
         router::{select_route, ActiveRoute, ChannelKind, PeerLink},
         stats::TransferSnapshot,
     },
@@ -34,8 +38,6 @@ use crate::{
 };
 
 const UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
-const CHAT_MAGIC: &[u8; 4] = b"OTCH";
-const LEAVE_MAGIC: &[u8; 4] = b"OTLV";
 const SPEEDTEST_MAGIC: &[u8; 4] = b"OTST";
 const SPEEDTEST_PROBES: u32 = 20;
 const SPEEDTEST_PAYLOAD_LEN: usize = 1360;
@@ -84,7 +86,17 @@ pub enum KernelCmd {
     RemovePeer(String),
     RefreshCandidates,
     RunSpeedtest(String),
-    BroadcastChat(String),
+    /// Generic upload to a single peer (auto single-path or multi-path striped).
+    SendData {
+        dst_peer_id: String,
+        class: TrafficClass,
+        payload: Vec<u8>,
+    },
+    /// Generic upload broadcast to all room peers.
+    BroadcastData {
+        class: TrafficClass,
+        payload: Vec<u8>,
+    },
     /// Notify all peers that we are leaving intentionally, then stop.
     BroadcastLeaveAndStop,
     Stop,
@@ -150,9 +162,11 @@ pub enum KernelEvent {
     },
     NeedReconnectRefresh,
     SpeedtestDone(SpeedtestResult),
-    ChatReceived {
+    /// Generic download: clean, reassembled payload delivered to the business layer.
+    DataReceived {
         from_peer_id: String,
-        text: String,
+        class: TrafficClass,
+        payload: Vec<u8>,
     },
     PeerExplicitLeft(String),
     PeerTimedOut(String),
@@ -162,6 +176,25 @@ pub struct KernelHandle {
     pub cmd_tx: UnboundedSender<KernelCmd>,
     pub evt_rx: UnboundedReceiver<KernelEvent>,
 }
+
+impl KernelHandle {
+    /// Unified upload interface to one peer. Kernel handles routing, failover, and multipath striping.
+    #[allow(dead_code)]
+    pub fn send(&self, dst_peer_id: String, class: TrafficClass, payload: Vec<u8>) {
+        let _ = self.cmd_tx.send(KernelCmd::SendData {
+            dst_peer_id,
+            class,
+            payload,
+        });
+    }
+
+    /// Unified broadcast upload interface to all room peers.
+    pub fn broadcast(&self, class: TrafficClass, payload: Vec<u8>) {
+        let _ = self.cmd_tx.send(KernelCmd::BroadcastData { class, payload });
+    }
+}
+
+const LEAVE_MAGIC: &[u8; 4] = b"OTLV";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TestPhase {
@@ -523,6 +556,8 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
             let mut active_test: Option<ActiveSpeedtest> = None;
             let mut inbound_uploads: HashMap<String, InboundUploadTrack> = HashMap::new();
             let mut outbound_down: Option<OutboundDownFlood> = None;
+            let mut reassembler = MultipathReassembler::default();
+            let mut next_msg_id: u32 = 1;
 
             let mut hb_tick = time::interval(Duration::from_millis(500));
             let mut test_tick = time::interval(Duration::from_millis(5));
@@ -560,22 +595,35 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 logger::info("speedtest", format!("开始测速：{pid}（{SPEEDTEST_PROBES} 包）"));
                                 active_test = Some(ActiveSpeedtest::new(pid));
                             }
-                            KernelCmd::BroadcastChat(text) => {
-                                let mut payload = Vec::with_capacity(4 + text.len());
-                                payload.extend_from_slice(CHAT_MAGIC);
-                                payload.extend_from_slice(text.as_bytes());
-                                let now = Instant::now();
+                            KernelCmd::SendData {
+                                dst_peer_id,
+                                class,
+                                payload,
+                            } => {
+                                send_abstract_payload(
+                                    &sock_v4,
+                                    sock_v6.as_ref(),
+                                    &mut peers,
+                                    &self_peer_id,
+                                    &dst_peer_id,
+                                    class,
+                                    &payload,
+                                    &mut next_msg_id,
+                                )
+                                .await;
+                            }
+                            KernelCmd::BroadcastData { class, payload } => {
                                 let peer_ids: Vec<String> = peers.keys().cloned().collect();
                                 for pid in peer_ids {
-                                    send_speedtest_pkt(
+                                    send_abstract_payload(
                                         &sock_v4,
                                         sock_v6.as_ref(),
                                         &mut peers,
                                         &self_peer_id,
                                         &pid,
-                                        0,
-                                        payload.clone(),
-                                        now,
+                                        class,
+                                        &payload,
+                                        &mut next_msg_id,
                                     )
                                     .await;
                                 }
@@ -656,6 +704,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &mut active_test,
                                     &mut inbound_uploads,
                                     &mut outbound_down,
+                                    &mut reassembler,
                                     frame,
                                     n,
                                     from,
@@ -685,6 +734,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &mut active_test,
                                     &mut inbound_uploads,
                                     &mut outbound_down,
+                                    &mut reassembler,
                                     frame,
                                     n,
                                     from,
@@ -1071,6 +1121,95 @@ async fn send_speedtest_pkt(
     }
 }
 
+/// Unified kernel upload dispatcher:
+/// - Small payloads (`<= CHUNK_PAYLOAD_MAX`) use the single lowest-score route.
+/// - Large payloads are striped across **all** alive paths (direct LAN/IPv6/P2P + healthy
+///   friend relays for `Stream`/`Bulk`) using weighted round-robin.
+#[allow(clippy::too_many_arguments)]
+async fn send_abstract_payload(
+    sock_v4: &UdpSocket,
+    sock_v6: Option<&Arc<UdpSocket>>,
+    peers: &mut HashMap<String, PeerLink>,
+    self_peer_id: &str,
+    dst_peer_id: &str,
+    class: TrafficClass,
+    payload: &[u8],
+    next_msg_id: &mut u32,
+) {
+    let now = Instant::now();
+    if payload.len() <= CHUNK_PAYLOAD_MAX {
+        send_speedtest_pkt(
+            sock_v4,
+            sock_v6,
+            peers,
+            self_peer_id,
+            dst_peer_id,
+            0,
+            payload.to_vec(),
+            now,
+        )
+        .await;
+        return;
+    }
+
+    let include_relays = matches!(class, TrafficClass::Stream | TrafficClass::Bulk);
+    let schedule = select_multipath_routes(peers, dst_peer_id, now, include_relays);
+    if schedule.is_empty() {
+        return;
+    }
+
+    let msg_id = *next_msg_id;
+    *next_msg_id = next_msg_id.wrapping_add(1);
+    let chunks = chunk_payload(msg_id, payload);
+
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let route = &schedule[idx % schedule.len()];
+        let inner = Frame {
+            kind: FrameKind::Data,
+            class,
+            flags: FLAG_MULTIPATH,
+            seq: idx as u64,
+            src: self_peer_id.to_string(),
+            dst: dst_peer_id.to_string(),
+            payload: chunk,
+        }
+        .encode();
+
+        match route {
+            ActiveRoute::Direct { addr, .. } => {
+                if send_udp_dual(sock_v4, sock_v6, &inner, *addr).await {
+                    if let Some(l) = peers.get_mut(dst_peer_id) {
+                        l.stats.record_tx(inner.len());
+                    }
+                }
+            }
+            ActiveRoute::Relay { via_peer_id } => {
+                if let Some((relay_addr, _, _)) = peers
+                    .get(via_peer_id)
+                    .and_then(|r| r.best_direct_path_readonly(now))
+                {
+                    let env = Frame {
+                        kind: FrameKind::Relay,
+                        class,
+                        flags: 0,
+                        seq: idx as u64,
+                        src: self_peer_id.to_string(),
+                        dst: dst_peer_id.to_string(),
+                        payload: inner,
+                    }
+                    .encode();
+                    if send_udp_dual(sock_v4, sock_v6, &env, relay_addr).await {
+                        if let Some(r) = peers.get_mut(via_peer_id) {
+                            r.stats.record_tx(env.len());
+                        }
+                    }
+                }
+            }
+            ActiveRoute::Probing => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_incoming_frame(
     sock_v4: &Arc<UdpSocket>,
@@ -1083,6 +1222,7 @@ async fn handle_incoming_frame(
     active_test: &mut Option<ActiveSpeedtest>,
     inbound_uploads: &mut HashMap<String, InboundUploadTrack>,
     outbound_down: &mut Option<OutboundDownFlood>,
+    reassembler: &mut MultipathReassembler,
     frame: Frame,
     raw_len: usize,
     from: SocketAddr,
@@ -1117,6 +1257,7 @@ async fn handle_incoming_frame(
                 active_test,
                 inbound_uploads,
                 outbound_down,
+                reassembler,
                 inner,
                 raw_len,
                 from,
@@ -1198,28 +1339,29 @@ async fn handle_incoming_frame(
             }
         }
         FrameKind::Data => {
-            if frame.payload.len() == 4 && &frame.payload[0..4] == LEAVE_MAGIC {
+            // Reassemble multi-path striped payloads transparently before inspecting or delivering.
+            let payload = if frame.flags & FLAG_MULTIPATH != 0 {
+                let Some(full) = reassembler.push(&frame.src, &frame.payload, now) else {
+                    return;
+                };
+                full
+            } else {
+                frame.payload
+            };
+
+            if payload.len() == 4 && &payload[0..4] == LEAVE_MAGIC {
                 peers.remove(&frame.src);
                 peer_net_info.remove(&frame.src);
                 logger::info("kernel", format!("收到成员 {} 主动离开通知", frame.src));
                 emit(KernelEvent::PeerExplicitLeft(frame.src));
                 return;
             }
-            if frame.payload.len() > 4 && &frame.payload[0..4] == CHAT_MAGIC {
-                if let Ok(text) = String::from_utf8(frame.payload[4..].to_vec()) {
-                    emit(KernelEvent::ChatReceived {
-                        from_peer_id: frame.src,
-                        text,
-                    });
-                }
-                return;
-            }
-            if frame.payload.len() >= 9 && &frame.payload[0..4] == SPEEDTEST_MAGIC {
-                let t_seq = u32::from_be_bytes(frame.payload[4..8].try_into().unwrap_or([0; 4]));
-                let op = frame.payload[8];
+            if payload.len() >= 9 && &payload[0..4] == SPEEDTEST_MAGIC {
+                let t_seq = u32::from_be_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
+                let op = payload[8];
                 match op {
                     ST_OP_PING => {
-                        let mut reply_payload = frame.payload;
+                        let mut reply_payload = payload;
                         reply_payload[8] = ST_OP_PONG;
                         let reply = Frame {
                             kind: FrameKind::Data,
@@ -1266,20 +1408,21 @@ async fn handle_incoming_frame(
                                 last_at: now,
                                 reported: false,
                             });
-                        entry.bytes += frame.payload.len() as u64;
+                        entry.bytes += payload.len() as u64;
                         entry.last_at = now;
                     }
                     ST_OP_UP_REPORT => {
-                        if frame.payload.len() >= 21 {
+                        if payload.len() >= 21 {
                             let rx_bytes =
-                                u64::from_be_bytes(frame.payload[9..17].try_into().unwrap_or([0; 8]));
+                                u64::from_be_bytes(payload[9..17].try_into().unwrap_or([0; 8]));
                             let elapsed_ms =
-                                u32::from_be_bytes(frame.payload[17..21].try_into().unwrap_or([10; 4]))
+                                u32::from_be_bytes(payload[17..21].try_into().unwrap_or([10; 4]))
                                     .max(10);
                             if let Some(ref mut st) = active_test {
                                 if st.peer_id == frame.src {
-                                    st.up_mbps =
-                                        (rx_bytes as f32 * 8.0) / (elapsed_ms as f32 / 1000.0) / 1_000_000.0;
+                                    st.up_mbps = (rx_bytes as f32 * 8.0)
+                                        / (elapsed_ms as f32 / 1000.0)
+                                        / 1_000_000.0;
                                 }
                             }
                         }
@@ -1312,13 +1455,21 @@ async fn handle_incoming_frame(
                                     st.down_first_at = Some(now);
                                 }
                                 st.down_last_at = Some(now);
-                                st.down_bytes += frame.payload.len() as u64;
+                                st.down_bytes += payload.len() as u64;
                             }
                         }
                     }
                     _ => {}
                 }
+                return;
             }
+
+            // Deliver any opaque business-layer payload through the single abstract download event.
+            emit(KernelEvent::DataReceived {
+                from_peer_id: frame.src,
+                class: frame.class,
+                payload,
+            });
         }
         FrameKind::Relay => unreachable!(),
     }
