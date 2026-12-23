@@ -137,7 +137,11 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 fn detect_local_ipv6() -> Option<Ipv6Addr> {
-    for probe in ["[2400:3200::1]:80", "[2606:4700:4700::1111]:80"] {
+    for probe in [
+        "[2400:3200::1]:80",
+        "[2402:4e00::]:80",
+        "[2606:4700:4700::1111]:80",
+    ] {
         if let Ok(sock) = UdpSocket::bind("[::]:0") {
             if sock.connect(probe).is_ok() {
                 if let Ok(addr) = sock.local_addr() {
@@ -151,6 +155,31 @@ fn detect_local_ipv6() -> Option<Ipv6Addr> {
         }
     }
     None
+}
+
+/// Binds a dual-stack TCP listener (`[::]:0` with `IPV6_V6ONLY = 0`) so both IPv4 and
+/// global IPv6 peers can connect to the exact same port, falling back to `0.0.0.0:0`.
+pub fn bind_dual_tcp_listener() -> std::io::Result<std::net::TcpListener> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IPV6, IPV6_V6ONLY};
+        if let Ok(l) = std::net::TcpListener::bind("[::]:0") {
+            let raw = l.as_raw_socket() as usize;
+            let v6_only: i32 = 0;
+            unsafe {
+                setsockopt(
+                    raw,
+                    IPPROTO_IPV6,
+                    IPV6_V6ONLY,
+                    &v6_only as *const i32 as *const u8,
+                    std::mem::size_of::<i32>() as i32,
+                );
+            }
+            return Ok(l);
+        }
+    }
+    std::net::TcpListener::bind("0.0.0.0:0")
 }
 
 fn query_stun(sock: &UdpSocket, stun_server: &str) -> Option<SocketAddr> {

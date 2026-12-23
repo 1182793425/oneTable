@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
@@ -86,7 +86,7 @@ impl ShareSender {
         let cfg = Arc::new(Mutex::new(initial_cfg));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        let tcp_listener = TcpListener::bind("0.0.0.0:0").ok();
+        let tcp_listener = crate::kernel::engine::bind_dual_tcp_listener().ok();
         let tcp_port = tcp_listener
             .as_ref()
             .and_then(|l| l.local_addr().ok())

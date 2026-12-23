@@ -9,7 +9,7 @@
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -281,8 +281,8 @@ impl FileTransferManager {
             .unwrap_or("file")
             .to_string();
 
-        let listener =
-            TcpListener::bind("0.0.0.0:0").map_err(|e| format!("绑定传输端口失败：{e}"))?;
+        let listener = crate::kernel::engine::bind_dual_tcp_listener()
+            .map_err(|e| format!("绑定传输端口失败：{e}"))?;
         let port = listener
             .local_addr()
             .map_err(|e| format!("获取端口失败：{e}"))?

@@ -1575,6 +1575,11 @@ impl OneTableApp {
         };
 
         let local_nat = room.local_nat;
+        let has_local_v6 = room
+            .self_peer
+            .candidates
+            .iter()
+            .any(|c| c.kind == "ipv6");
         let is_direct = room.is_direct;
         let my_direct_link = room.my_direct_link.clone();
         let room_title = room.summary.name.clone();
@@ -1808,14 +1813,26 @@ impl OneTableApp {
                         let pstat = status_snapshot.get(pid);
                         let is_alive = *is_me || pstat.map(|s| s.mode != LinkMode::Probing).unwrap_or(false);
                         let (rtt_label, rtt_color, rtt_tip) = if *is_me {
+                            let label = if has_local_v6 {
+                                format!("{} · IPv6", local_nat.label_zh())
+                            } else {
+                                local_nat.label_zh().to_string()
+                            };
                             (
-                                local_nat.label_zh().to_string(),
-                                match local_nat {
-                                    NatKind::Cone => egui::Color32::from_rgb(15, 118, 110),
-                                    NatKind::Symmetric => egui::Color32::from_rgb(217, 119, 6),
-                                    NatKind::Unknown => egui::Color32::GRAY,
+                                label,
+                                match (local_nat, has_local_v6) {
+                                    (_, true) | (NatKind::Cone, false) => {
+                                        egui::Color32::from_rgb(15, 118, 110)
+                                    }
+                                    (NatKind::Symmetric, false) => {
+                                        egui::Color32::from_rgb(217, 119, 6)
+                                    }
+                                    (NatKind::Unknown, false) => egui::Color32::GRAY,
                                 },
-                                Some("本机 NAT 类型（锥形易直连，对称型需 IPv6 或中继）".to_string()),
+                                Some(
+                                    "选路优先级：局域网 → IPv6 → IPv4 P2P 打洞 → 好友中继\n（双锥形 NAT 或双公网 IPv6 均可直连）"
+                                        .to_string(),
+                                ),
                             )
                         } else if let Some(s) = pstat {
                             let tip = if s.stats.relay_forwarded_total > 0 {
@@ -1971,7 +1988,7 @@ impl OneTableApp {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 let rtt_resp = ui.add_sized(
-                                                    [76.0, 20.0],
+                                                    [108.0, 20.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(&rtt_label)
                                                             .size(11.5)
