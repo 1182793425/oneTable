@@ -24,6 +24,7 @@ const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [380.0, 290.0];
+const SETTINGS_SIZE: [f32; 2] = [380.0, 430.0];
 const ROOM_SIZE: [f32; 2] = [560.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
 const COL_VLAN_W: f32 = 48.0;
@@ -1181,6 +1182,7 @@ impl OneTableApp {
                         {
                             self.server_url = self.config.server_url.clone();
                             self.page = Page::Settings;
+                            Self::resize_viewport(ctx, SETTINGS_SIZE);
                         }
                         if show_settings && has_update {
                             let btn = egui::Button::new(
@@ -2753,6 +2755,8 @@ impl OneTableApp {
         let mut export_logs_clicked = false;
         let mut check_clicked = false;
         let mut install_clicked = false;
+        let mut toggle_admin_clicked = false;
+        let always_admin = is_always_run_as_admin();
 
         egui::CentralPanel::default()
             .frame(
@@ -2930,9 +2934,66 @@ impl OneTableApp {
                             },
                         );
                     });
+                ui.add_space(12.0);
+
+                // Card 4: Always Run as Administrator (HKCU AppCompatFlags\Layers)
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("启动权限")
+                                .size(12.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(24, 24, 27)),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(if always_admin {
+                                "已开启：双击启动时自动以管理员身份运行"
+                            } else {
+                                "开启虚拟局域网（WinTun）需要管理员权限"
+                            })
+                            .size(11.0)
+                            .color(if always_admin {
+                                egui::Color32::from_rgb(22, 163, 74)
+                            } else {
+                                egui::Color32::from_rgb(113, 113, 122)
+                            }),
+                        );
+                        ui.add_space(8.0);
+                        let label = if always_admin {
+                            "取消常为管理员打开"
+                        } else {
+                            "将软件设置为常为管理员打开"
+                        };
+                        if ui
+                            .add_sized([inner_w, ROW_H], egui::Button::new(label))
+                            .clicked()
+                        {
+                            toggle_admin_clicked = true;
+                        }
+                    });
             });
 
-        if check_clicked {
+        if toggle_admin_clicked {
+            let next = !always_admin;
+            match set_always_run_as_admin(next) {
+                Ok(()) => {
+                    let msg = if next {
+                        "已设置为常为管理员打开（下次启动生效）"
+                    } else {
+                        "已取消常为管理员打开"
+                    };
+                    logger::info("settings", msg);
+                    self.set_status(msg, false);
+                }
+                Err(e) => {
+                    self.set_status(e, true);
+                }
+            }
+        } else if check_clicked {
             self.trigger_check_update(ctx);
         } else if install_clicked {
             self.trigger_install_update(ctx);
@@ -3004,6 +3065,78 @@ fn apply_compact_style(ctx: &egui::Context) {
         .text_styles
         .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
     ctx.set_style(style);
+}
+
+#[cfg(windows)]
+const APP_COMPAT_LAYERS_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+
+#[cfg(windows)]
+fn is_always_run_as_admin() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_str = exe.to_string_lossy();
+    let Ok(out) = std::process::Command::new("reg")
+        .args(["query", APP_COMPAT_LAYERS_KEY, "/v", &exe_str])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.to_ascii_uppercase().contains("RUNASADMIN")
+}
+
+#[cfg(not(windows))]
+fn is_always_run_as_admin() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn set_always_run_as_admin(enable: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
+    let exe_str = exe.to_string_lossy();
+    let mut cmd = std::process::Command::new("reg");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if enable {
+        cmd.args([
+            "add",
+            APP_COMPAT_LAYERS_KEY,
+            "/v",
+            &exe_str,
+            "/t",
+            "REG_SZ",
+            "/d",
+            "~ RUNASADMIN",
+            "/f",
+        ]);
+    } else {
+        cmd.args(["delete", APP_COMPAT_LAYERS_KEY, "/v", &exe_str, "/f"]);
+    }
+    let out = cmd.output().map_err(|e| format!("调用 reg.exe 失败：{e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "修改管理员启动设置失败".to_string()
+        } else {
+            format!("修改管理员启动设置失败：{err}")
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn set_always_run_as_admin(_enable: bool) -> Result<(), String> {
+    Err("仅支持 Windows".to_string())
 }
 
 fn install_chinese_font(ctx: &egui::Context) {
