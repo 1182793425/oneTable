@@ -1091,20 +1091,7 @@ impl OneTableApp {
                 let gap = ui.spacing().item_spacing.x;
                 let total_w = ui.available_width();
 
-                // 1. Compact Nickname row
-                ui.allocate_ui_with_layout(
-                    egui::vec2(total_w, ROW_H),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        Self::fixed_label(ui, "昵称", LABEL_W);
-                        let input_w = (total_w - LABEL_W - gap).max(80.0);
-                        Self::fixed_input(ui, &mut self.nickname, input_w, "输入显示昵称", false);
-                    },
-                );
-
-                ui.add_space(12.0);
-
-                // 2. Compact 2-tab switcher (same size & style as room tabs)
+                // 1. Compact 2-tab switcher tightly below top bar (same size & style as room tabs)
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, 26.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -1155,9 +1142,22 @@ impl OneTableApp {
                     },
                 );
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
-                // 3. Active tab body (calm, focused, zero clutter)
+                // 2. Shared Nickname row
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        Self::fixed_label(ui, "昵称", LABEL_W);
+                        let input_w = (total_w - LABEL_W - gap).max(80.0);
+                        Self::fixed_input(ui, &mut self.nickname, input_w, "输入显示昵称", false);
+                    },
+                );
+
+                ui.add_space(12.0);
+
+                // 3. Active tab body (all neutral buttons; blue reserved for active tab ONLY)
                 let card_pad = 12.0;
                 let inner_w = (total_w - card_pad * 2.0).max(160.0);
                 egui::Frame::NONE
@@ -1172,14 +1172,7 @@ impl OneTableApp {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add_sized(
-                                            [half_w, ROW_H],
-                                            egui::Button::new(
-                                                egui::RichText::new("创建房间")
-                                                    .color(egui::Color32::WHITE),
-                                            )
-                                            .fill(egui::Color32::from_rgb(37, 99, 235)),
-                                        )
+                                        .add_sized([half_w, ROW_H], egui::Button::new("创建房间"))
                                         .clicked()
                                     {
                                         if self.save_nickname().is_some() {
@@ -2307,9 +2300,8 @@ impl OneTableApp {
                     let scroll_h = (ui.available_height() - input_area_h).max(100.0);
 
                     let msg_font = self.config.chat_font_size.clamp(12.0, 24.0);
-                    let time_font = (msg_font - 2.0).max(10.0);
 
-                    // Top: flat, bubble-free plain text conversation stream
+                    // Top: flat, bubble-free plain text conversation stream (timestamp shown on hover)
                     egui::ScrollArea::vertical()
                         .id_salt("chat_scroll")
                         .stick_to_bottom(true)
@@ -2327,16 +2319,6 @@ impl OneTableApp {
                                 for m in &chat_msgs {
                                     let is_self = m.sender_id == my_id;
                                     let mut job = egui::text::LayoutJob::default();
-                                    job.append(
-                                        &format!("{}  ", m.time),
-                                        0.0,
-                                        egui::TextFormat {
-                                            font_id: egui::FontId::monospace(time_font),
-                                            color: egui::Color32::from_rgb(161, 161, 170),
-                                            valign: egui::Align::BOTTOM,
-                                            ..Default::default()
-                                        },
-                                    );
                                     job.append(
                                         &format!("{}：", m.sender),
                                         0.0,
@@ -2361,7 +2343,8 @@ impl OneTableApp {
                                             ..Default::default()
                                         },
                                     );
-                                    ui.add(egui::Label::new(job).wrap());
+                                    ui.add(egui::Label::new(job).wrap())
+                                        .on_hover_text(format!("发送时间：{}", m.time));
                                     ui.add_space(3.0);
                                 }
                             }
@@ -2376,6 +2359,14 @@ impl OneTableApp {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             let input_w = (total_w - 56.0 - gap).max(80.0);
+                            let ime_composing = ui.input(|i| {
+                                i.events.iter().any(|e| {
+                                    matches!(
+                                        e,
+                                        egui::Event::Ime(egui::ImeEvent::Preedit(s)) if !s.is_empty()
+                                    )
+                                })
+                            });
                             let resp = Self::fixed_input(
                                 ui,
                                 &mut self.chat_input,
@@ -2383,12 +2374,14 @@ impl OneTableApp {
                                 "输入文字消息，回车发送…",
                                 false,
                             );
-                            let enter_send =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if enter_send
-                                || ui.add_sized([56.0, ROW_H], egui::Button::new("发送")).clicked()
-                            {
+                            let enter_send = !ime_composing
+                                && resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let btn_send =
+                                ui.add_sized([56.0, ROW_H], egui::Button::new("发送")).clicked();
+                            if enter_send || btn_send {
                                 send_chat_clicked = true;
+                                resp.request_focus();
                             }
                         },
                     );
@@ -2494,14 +2487,7 @@ impl OneTableApp {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 if ui
-                                    .add_sized(
-                                        [half_w, ROW_H],
-                                        egui::Button::new(
-                                            egui::RichText::new("保存")
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .fill(egui::Color32::from_rgb(37, 99, 235)),
-                                    )
+                                    .add_sized([half_w, ROW_H], egui::Button::new("保存"))
                                     .clicked()
                                 {
                                     let trimmed = self.server_url.trim().to_string();
