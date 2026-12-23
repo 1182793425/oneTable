@@ -1104,16 +1104,15 @@ impl OneTableApp {
 
                 ui.add_space(12.0);
 
-                // 2. Clean 2-tab switcher (same visual style as room tabs)
-                let tab_w = ((total_w - gap) * 0.5).max(80.0);
+                // 2. Compact 2-tab switcher (same size & style as room tabs)
                 ui.allocate_ui_with_layout(
-                    egui::vec2(total_w, 28.0),
+                    egui::vec2(total_w, 26.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         let s_active = self.home_tab == HomeTab::Server;
                         let s_btn = egui::Button::new(
-                            egui::RichText::new("联机房间")
-                                .size(12.5)
+                            egui::RichText::new("信令联机")
+                                .size(12.0)
                                 .strong()
                                 .color(if s_active {
                                     egui::Color32::WHITE
@@ -1127,15 +1126,15 @@ impl OneTableApp {
                             egui::Color32::from_rgb(244, 244, 245)
                         })
                         .corner_radius(egui::CornerRadius::same(4))
-                        .min_size(egui::vec2(tab_w, 28.0));
+                        .min_size(egui::vec2(78.0, 26.0));
                         if ui.add(s_btn).clicked() {
                             self.home_tab = HomeTab::Server;
                         }
 
                         let d_active = self.home_tab == HomeTab::Direct;
                         let d_btn = egui::Button::new(
-                            egui::RichText::new("无服务器直连")
-                                .size(12.5)
+                            egui::RichText::new("无信令直连")
+                                .size(12.0)
                                 .strong()
                                 .color(if d_active {
                                     egui::Color32::WHITE
@@ -1149,14 +1148,14 @@ impl OneTableApp {
                             egui::Color32::from_rgb(244, 244, 245)
                         })
                         .corner_radius(egui::CornerRadius::same(4))
-                        .min_size(egui::vec2(tab_w, 28.0));
+                        .min_size(egui::vec2(86.0, 26.0));
                         if ui.add(d_btn).clicked() {
                             self.home_tab = HomeTab::Direct;
                         }
                     },
                 );
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
                 // 3. Active tab body (calm, focused, zero clutter)
                 let card_pad = 12.0;
@@ -1173,19 +1172,26 @@ impl OneTableApp {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add_sized([half_w, ROW_H], egui::Button::new("浏览大厅"))
-                                        .clicked()
-                                    {
-                                        self.open_lobby(ctx);
-                                    }
-                                    if ui
-                                        .add_sized([half_w, ROW_H], egui::Button::new("创建房间"))
+                                        .add_sized(
+                                            [half_w, ROW_H],
+                                            egui::Button::new(
+                                                egui::RichText::new("创建房间")
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(37, 99, 235)),
+                                        )
                                         .clicked()
                                     {
                                         if self.save_nickname().is_some() {
                                             self.page = Page::OnlineRoom { is_host: true };
                                             self.set_status("就绪", false);
                                         }
+                                    }
+                                    if ui
+                                        .add_sized([half_w, ROW_H], egui::Button::new("浏览大厅"))
+                                        .clicked()
+                                    {
+                                        self.open_lobby(ctx);
                                     }
                                 },
                             );
@@ -1195,12 +1201,13 @@ impl OneTableApp {
                                 egui::vec2(inner_w, ROW_H),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    let input_w = (inner_w - BTN_JOIN_W - gap).max(80.0);
+                                    let btn_w = 72.0;
+                                    let input_w = (inner_w - btn_w - gap).max(80.0);
                                     let resp = Self::fixed_input(
                                         ui,
                                         &mut self.join_room_id,
                                         input_w,
-                                        "粘贴房间链接或房间号加入",
+                                        "粘贴房间链接或房间号",
                                         false,
                                     );
                                     let enter_join = resp.lost_focus()
@@ -1208,10 +1215,7 @@ impl OneTableApp {
 
                                     if enter_join
                                         || ui
-                                            .add_sized(
-                                                [BTN_JOIN_W, ROW_H],
-                                                egui::Button::new("加入"),
-                                            )
+                                            .add_sized([btn_w, ROW_H], egui::Button::new("链接直连"))
                                             .clicked()
                                     {
                                         if self.save_nickname().is_some() {
