@@ -35,8 +35,15 @@ use crate::{
 
 const UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
 const SPEEDTEST_MAGIC: &[u8; 4] = b"OTST";
-const SPEEDTEST_PROBES: u32 = 30;
+const SPEEDTEST_PROBES: u32 = 20;
 const SPEEDTEST_PAYLOAD_LEN: usize = 1200;
+const SPEEDTEST_FLOOD_MS: u64 = 750;
+const ST_OP_PING: u8 = 0;
+const ST_OP_PONG: u8 = 1;
+const ST_OP_UP_DATA: u8 = 2;
+const ST_OP_UP_REPORT: u8 = 3;
+const ST_OP_DOWN_REQ: u8 = 4;
+const ST_OP_DOWN_DATA: u8 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CandidateAddr {
@@ -61,7 +68,8 @@ pub struct SpeedtestResult {
     pub max_ms: f32,
     pub jitter_ms: f32,
     pub loss_pct: f32,
-    pub est_mbps: f32,
+    pub up_mbps: f32,
+    pub down_mbps: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -126,15 +134,43 @@ pub struct KernelHandle {
     pub evt_rx: UnboundedReceiver<KernelEvent>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestPhase {
+    Latency,
+    Upload,
+    Download,
+}
+
 struct ActiveSpeedtest {
     peer_id: String,
+    phase: TestPhase,
     sent: u32,
     received: u32,
-    bytes_received: u64,
     started_at: Instant,
+    phase_started_at: Instant,
     last_send_at: Instant,
     sent_times: HashMap<u32, Instant>,
     rtts_ms: Vec<f32>,
+    up_mbps: f32,
+    down_bytes: u64,
+    down_first_at: Option<Instant>,
+    down_last_at: Option<Instant>,
+    down_req_sent: bool,
+}
+
+/// Tracks an inbound upload flood test from a remote peer so we can report real received Mbps.
+struct InboundUploadTrack {
+    bytes: u64,
+    first_at: Instant,
+    last_at: Instant,
+    reported: bool,
+}
+
+/// Active outbound download flood requested by a remote peer.
+struct OutboundDownFlood {
+    peer_id: String,
+    ends_at: Instant,
+    seq: u32,
 }
 
 impl ActiveSpeedtest {
@@ -142,18 +178,23 @@ impl ActiveSpeedtest {
         let now = Instant::now();
         Self {
             peer_id,
+            phase: TestPhase::Latency,
             sent: 0,
             received: 0,
-            bytes_received: 0,
             started_at: now,
+            phase_started_at: now,
             last_send_at: now - Duration::from_millis(100),
             sent_times: HashMap::new(),
             rtts_ms: Vec::with_capacity(SPEEDTEST_PROBES as usize),
+            up_mbps: 0.0,
+            down_bytes: 0,
+            down_first_at: None,
+            down_last_at: None,
+            down_req_sent: false,
         }
     }
 
     fn finish(self) -> SpeedtestResult {
-        let elapsed = self.started_at.elapsed().as_secs_f32().max(0.05);
         let (min_ms, avg_ms, max_ms, jitter_ms) = if self.rtts_ms.is_empty() {
             (0.0, 0.0, 0.0, 0.0)
         } else {
@@ -173,7 +214,14 @@ impl ActiveSpeedtest {
         };
         let sent = self.sent.max(1);
         let loss_pct = ((sent.saturating_sub(self.received)) as f32 / sent as f32) * 100.0;
-        let est_mbps = (self.bytes_received as f32 * 8.0) / elapsed / 1_000_000.0;
+        let down_mbps = match (self.down_first_at, self.down_last_at) {
+            (Some(a), Some(b)) => {
+                let secs = b.duration_since(a).as_secs_f32().max(0.05);
+                (self.down_bytes as f32 * 8.0) / secs / 1_000_000.0
+            }
+            _ => 0.0,
+        };
+        let _ = self.started_at;
         SpeedtestResult {
             peer_id: self.peer_id,
             sent: self.sent,
@@ -183,7 +231,8 @@ impl ActiveSpeedtest {
             max_ms,
             jitter_ms,
             loss_pct,
-            est_mbps,
+            up_mbps: self.up_mbps,
+            down_mbps,
         }
     }
 }
@@ -442,9 +491,11 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
 
             let mut peers: HashMap<String, PeerLink> = HashMap::new();
             let mut active_test: Option<ActiveSpeedtest> = None;
+            let mut inbound_uploads: HashMap<String, InboundUploadTrack> = HashMap::new();
+            let mut outbound_down: Option<OutboundDownFlood> = None;
 
             let mut hb_tick = time::interval(Duration::from_millis(500));
-            let mut test_tick = time::interval(Duration::from_millis(20));
+            let mut test_tick = time::interval(Duration::from_millis(5));
             let mut tick_count: u64 = 0;
 
             let mut buf_v4 = vec![0u8; 65_535];
@@ -529,6 +580,8 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &mut peers,
                                     &self_peer_id,
                                     &mut active_test,
+                                    &mut inbound_uploads,
+                                    &mut outbound_down,
                                     frame,
                                     n,
                                     from,
@@ -553,6 +606,8 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &mut peers,
                                     &self_peer_id,
                                     &mut active_test,
+                                    &mut inbound_uploads,
+                                    &mut outbound_down,
                                     frame,
                                     n,
                                     from,
@@ -677,73 +732,110 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                         }
                     }
 
-                    _ = test_tick.tick(), if active_test.is_some() => {
+                    _ = test_tick.tick(), if active_test.is_some() || outbound_down.is_some() || !inbound_uploads.is_empty() => {
                         let now = Instant::now();
-                        let mut finished = false;
-                        if let Some(ref mut st) = active_test {
-                            if st.sent < SPEEDTEST_PROBES && st.last_send_at.elapsed() >= Duration::from_millis(35) {
-                                let seq = st.sent + 1;
-                                st.sent = seq;
-                                st.last_send_at = now;
-                                st.sent_times.insert(seq, now);
 
-                                let mut payload = vec![0u8; SPEEDTEST_PAYLOAD_LEN];
-                                payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
-                                payload[4..8].copy_from_slice(&seq.to_be_bytes());
-                                payload[8] = 0; // 0 = request
-
-                                let pid = st.peer_id.clone();
-                                let route = select_route(&mut peers, &pid, now);
-                                let frame = Frame {
-                                    kind: FrameKind::Data,
-                                    class: TrafficClass::Realtime,
-                                    flags: 0,
-                                    seq: seq as u64,
-                                    src: self_peer_id.clone(),
-                                    dst: pid.clone(),
-                                    payload,
-                                }.encode();
-
-                                match route {
-                                    ActiveRoute::Direct { addr, .. } => {
-                                        if send_udp_dual(&sock_v4, sock_v6.as_ref(), &frame, addr).await {
-                                            if let Some(l) = peers.get_mut(&pid) {
-                                                l.stats.record_tx(frame.len());
-                                            }
-                                        }
-                                    }
-                                    ActiveRoute::Relay { via_peer_id } => {
-                                        if let Some((relay_addr, _, _)) =
-                                            peers.get(&via_peer_id).and_then(|r| r.best_direct_path_readonly(now))
-                                        {
-                                            let env = Frame {
-                                                kind: FrameKind::Relay,
-                                                class: TrafficClass::Realtime,
-                                                flags: 0,
-                                                seq: seq as u64,
-                                                src: self_peer_id.clone(),
-                                                dst: pid,
-                                                payload: frame,
-                                            }.encode();
-                                            let _ = send_udp_dual(&sock_v4, sock_v6.as_ref(), &env, relay_addr).await;
-                                        }
-                                    }
-                                    ActiveRoute::Probing => {}
-                                }
-                            } else if st.sent >= SPEEDTEST_PROBES
-                                && (st.received >= SPEEDTEST_PROBES
-                                    || st.last_send_at.elapsed() >= Duration::from_millis(600))
-                            {
-                                finished = true;
+                        // 1. Report any finished inbound upload flood back to sender
+                        let mut to_report: Vec<(String, u64, u32)> = Vec::new();
+                        for (src_id, tr) in inbound_uploads.iter_mut() {
+                            if !tr.reported && now.duration_since(tr.last_at) >= Duration::from_millis(220) {
+                                tr.reported = true;
+                                let ms = tr.last_at.duration_since(tr.first_at).as_millis().max(10) as u32;
+                                to_report.push((src_id.clone(), tr.bytes, ms));
                             }
                         }
+                        inbound_uploads.retain(|_, tr| !tr.reported);
+                        for (dst_id, rx_bytes, elapsed_ms) in to_report {
+                            let mut payload = vec![0u8; 21];
+                            payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
+                            payload[4..8].copy_from_slice(&0u32.to_be_bytes());
+                            payload[8] = ST_OP_UP_REPORT;
+                            payload[9..17].copy_from_slice(&rx_bytes.to_be_bytes());
+                            payload[17..21].copy_from_slice(&elapsed_ms.to_be_bytes());
+                            send_speedtest_pkt(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &dst_id, 0, payload, now).await;
+                        }
+
+                        // 2. Pump outbound download flood requested by remote peer
+                        if let Some(ref mut flood) = outbound_down {
+                            if now < flood.ends_at {
+                                let pid = flood.peer_id.clone();
+                                for _ in 0..8 {
+                                    flood.seq += 1;
+                                    let mut payload = vec![0u8; SPEEDTEST_PAYLOAD_LEN];
+                                    payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
+                                    payload[4..8].copy_from_slice(&flood.seq.to_be_bytes());
+                                    payload[8] = ST_OP_DOWN_DATA;
+                                    send_speedtest_pkt(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &pid, flood.seq as u64, payload, now).await;
+                                }
+                            } else {
+                                outbound_down = None;
+                            }
+                        }
+
+                        // 3. Drive our own active speedtest state machine: Latency -> Upload -> Download
+                        let mut finished = false;
+                        if let Some(ref mut st) = active_test {
+                            let pid = st.peer_id.clone();
+                            match st.phase {
+                                TestPhase::Latency => {
+                                    if st.sent < SPEEDTEST_PROBES && st.last_send_at.elapsed() >= Duration::from_millis(30) {
+                                        let seq = st.sent + 1;
+                                        st.sent = seq;
+                                        st.last_send_at = now;
+                                        st.sent_times.insert(seq, now);
+
+                                        let mut payload = vec![0u8; 64];
+                                        payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
+                                        payload[4..8].copy_from_slice(&seq.to_be_bytes());
+                                        payload[8] = ST_OP_PING;
+                                        send_speedtest_pkt(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &pid, seq as u64, payload, now).await;
+                                    } else if st.sent >= SPEEDTEST_PROBES
+                                        && (st.received >= SPEEDTEST_PROBES
+                                            || st.last_send_at.elapsed() >= Duration::from_millis(350))
+                                    {
+                                        st.phase = TestPhase::Upload;
+                                        st.phase_started_at = now;
+                                    }
+                                }
+                                TestPhase::Upload => {
+                                    if now.duration_since(st.phase_started_at) < Duration::from_millis(SPEEDTEST_FLOOD_MS) {
+                                        for i in 0..8u32 {
+                                            let mut payload = vec![0u8; SPEEDTEST_PAYLOAD_LEN];
+                                            payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
+                                            payload[4..8].copy_from_slice(&i.to_be_bytes());
+                                            payload[8] = ST_OP_UP_DATA;
+                                            send_speedtest_pkt(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &pid, i as u64, payload, now).await;
+                                        }
+                                    } else if st.up_mbps > 0.0
+                                        || now.duration_since(st.phase_started_at) >= Duration::from_millis(SPEEDTEST_FLOOD_MS + 650)
+                                    {
+                                        st.phase = TestPhase::Download;
+                                        st.phase_started_at = now;
+                                        st.down_req_sent = false;
+                                    }
+                                }
+                                TestPhase::Download => {
+                                    if !st.down_req_sent {
+                                        st.down_req_sent = true;
+                                        let mut payload = vec![0u8; 16];
+                                        payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
+                                        payload[4..8].copy_from_slice(&0u32.to_be_bytes());
+                                        payload[8] = ST_OP_DOWN_REQ;
+                                        send_speedtest_pkt(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &pid, 0, payload, now).await;
+                                    } else if now.duration_since(st.phase_started_at) >= Duration::from_millis(SPEEDTEST_FLOOD_MS + 450) {
+                                        finished = true;
+                                    }
+                                }
+                            }
+                        }
+
                         if finished {
                             if let Some(st) = active_test.take() {
                                 let res = st.finish();
                                 logger::info(
                                     "speedtest",
                                     format!(
-                                        "{} 完成：{}/{} 包, 延迟 {:.1}/{:.1}/{:.1}ms, 抖动 {:.1}ms, 丢包 {:.1}%, {:.2} Mbps",
+                                        "{} 完成：{}/{} 包, 延迟 {:.1}/{:.1}/{:.1}ms, 抖动 {:.1}ms, 丢包 {:.1}%, ↑ {:.1} Mbps, ↓ {:.1} Mbps",
                                         res.peer_id,
                                         res.received,
                                         res.sent,
@@ -752,7 +844,8 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                         res.max_ms,
                                         res.jitter_ms,
                                         res.loss_pct,
-                                        res.est_mbps
+                                        res.up_mbps,
+                                        res.down_mbps
                                     ),
                                 );
                                 emit(KernelEvent::SpeedtestDone(res));
@@ -768,12 +861,66 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn send_speedtest_pkt(
+    sock_v4: &UdpSocket,
+    sock_v6: Option<&Arc<UdpSocket>>,
+    peers: &mut HashMap<String, PeerLink>,
+    self_peer_id: &str,
+    dst_peer_id: &str,
+    seq: u64,
+    payload: Vec<u8>,
+    now: Instant,
+) {
+    let route = select_route(peers, dst_peer_id, now);
+    let frame = Frame {
+        kind: FrameKind::Data,
+        class: TrafficClass::Realtime,
+        flags: 0,
+        seq,
+        src: self_peer_id.to_string(),
+        dst: dst_peer_id.to_string(),
+        payload,
+    }
+    .encode();
+
+    match route {
+        ActiveRoute::Direct { addr, .. } => {
+            if send_udp_dual(sock_v4, sock_v6, &frame, addr).await {
+                if let Some(l) = peers.get_mut(dst_peer_id) {
+                    l.stats.record_tx(frame.len());
+                }
+            }
+        }
+        ActiveRoute::Relay { via_peer_id } => {
+            if let Some((relay_addr, _, _)) =
+                peers.get(&via_peer_id).and_then(|r| r.best_direct_path_readonly(now))
+            {
+                let env = Frame {
+                    kind: FrameKind::Relay,
+                    class: TrafficClass::Realtime,
+                    flags: 0,
+                    seq,
+                    src: self_peer_id.to_string(),
+                    dst: dst_peer_id.to_string(),
+                    payload: frame,
+                }
+                .encode();
+                let _ = send_udp_dual(sock_v4, sock_v6, &env, relay_addr).await;
+            }
+        }
+        ActiveRoute::Probing => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_frame(
     sock_v4: &UdpSocket,
     sock_v6: Option<&Arc<UdpSocket>>,
     peers: &mut HashMap<String, PeerLink>,
     self_peer_id: &str,
     active_test: &mut Option<ActiveSpeedtest>,
+    inbound_uploads: &mut HashMap<String, InboundUploadTrack>,
+    outbound_down: &mut Option<OutboundDownFlood>,
     frame: Frame,
     raw_len: usize,
     from: SocketAddr,
@@ -803,6 +950,8 @@ async fn handle_incoming_frame(
                 peers,
                 self_peer_id,
                 active_test,
+                inbound_uploads,
+                outbound_down,
                 inner,
                 raw_len,
                 from,
@@ -872,46 +1021,95 @@ async fn handle_incoming_frame(
             }
         }
         FrameKind::Data => {
-            // Built-in speedtest echo responder & receiver
             if frame.payload.len() >= 9 && &frame.payload[0..4] == SPEEDTEST_MAGIC {
                 let t_seq = u32::from_be_bytes(frame.payload[4..8].try_into().unwrap_or([0; 4]));
-                let is_reply = frame.payload[8] == 1;
-                if !is_reply {
-                    let mut reply_payload = frame.payload;
-                    reply_payload[8] = 1;
-                    let reply = Frame {
-                        kind: FrameKind::Data,
-                        class: TrafficClass::Realtime,
-                        flags: 0,
-                        seq: frame.seq,
-                        src: self_peer_id.to_string(),
-                        dst: frame.src.clone(),
-                        payload: reply_payload,
-                    }
-                    .encode();
-                    if via_relay {
-                        let env = Frame {
-                            kind: FrameKind::Relay,
+                let op = frame.payload[8];
+                match op {
+                    ST_OP_PING => {
+                        let mut reply_payload = frame.payload;
+                        reply_payload[8] = ST_OP_PONG;
+                        let reply = Frame {
+                            kind: FrameKind::Data,
                             class: TrafficClass::Realtime,
                             flags: 0,
                             seq: frame.seq,
                             src: self_peer_id.to_string(),
-                            dst: frame.src,
-                            payload: reply,
+                            dst: frame.src.clone(),
+                            payload: reply_payload,
                         }
                         .encode();
-                        let _ = send_udp_dual(sock_v4, sock_v6, &env, from).await;
-                    } else {
-                        let _ = send_udp_dual(sock_v4, sock_v6, &reply, from).await;
-                    }
-                } else if let Some(ref mut st) = active_test {
-                    if st.peer_id == frame.src {
-                        if let Some(sent_at) = st.sent_times.remove(&t_seq) {
-                            st.received += 1;
-                            st.bytes_received += frame.payload.len() as u64;
-                            st.rtts_ms.push(sent_at.elapsed().as_secs_f32() * 1000.0);
+                        if via_relay {
+                            let env = Frame {
+                                kind: FrameKind::Relay,
+                                class: TrafficClass::Realtime,
+                                flags: 0,
+                                seq: frame.seq,
+                                src: self_peer_id.to_string(),
+                                dst: frame.src,
+                                payload: reply,
+                            }
+                            .encode();
+                            let _ = send_udp_dual(sock_v4, sock_v6, &env, from).await;
+                        } else {
+                            let _ = send_udp_dual(sock_v4, sock_v6, &reply, from).await;
                         }
                     }
+                    ST_OP_PONG => {
+                        if let Some(ref mut st) = active_test {
+                            if st.peer_id == frame.src {
+                                if let Some(sent_at) = st.sent_times.remove(&t_seq) {
+                                    st.received += 1;
+                                    st.rtts_ms.push(sent_at.elapsed().as_secs_f32() * 1000.0);
+                                }
+                            }
+                        }
+                    }
+                    ST_OP_UP_DATA => {
+                        let entry = inbound_uploads
+                            .entry(frame.src)
+                            .or_insert_with(|| InboundUploadTrack {
+                                bytes: 0,
+                                first_at: now,
+                                last_at: now,
+                                reported: false,
+                            });
+                        entry.bytes += frame.payload.len() as u64;
+                        entry.last_at = now;
+                    }
+                    ST_OP_UP_REPORT => {
+                        if frame.payload.len() >= 21 {
+                            let rx_bytes =
+                                u64::from_be_bytes(frame.payload[9..17].try_into().unwrap_or([0; 8]));
+                            let elapsed_ms =
+                                u32::from_be_bytes(frame.payload[17..21].try_into().unwrap_or([10; 4]))
+                                    .max(10);
+                            if let Some(ref mut st) = active_test {
+                                if st.peer_id == frame.src {
+                                    st.up_mbps =
+                                        (rx_bytes as f32 * 8.0) / (elapsed_ms as f32 / 1000.0) / 1_000_000.0;
+                                }
+                            }
+                        }
+                    }
+                    ST_OP_DOWN_REQ => {
+                        *outbound_down = Some(OutboundDownFlood {
+                            peer_id: frame.src,
+                            ends_at: now + Duration::from_millis(SPEEDTEST_FLOOD_MS),
+                            seq: 0,
+                        });
+                    }
+                    ST_OP_DOWN_DATA => {
+                        if let Some(ref mut st) = active_test {
+                            if st.peer_id == frame.src {
+                                if st.down_first_at.is_none() {
+                                    st.down_first_at = Some(now);
+                                }
+                                st.down_last_at = Some(now);
+                                st.down_bytes += frame.payload.len() as u64;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

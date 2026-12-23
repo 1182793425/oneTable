@@ -682,8 +682,14 @@ impl OneTableApp {
                         self.speedtesting_peer = None;
                     }
                     let summary = format!(
-                        "测速完成：{:.1}/{:.1}/{:.1} ms · 抖动 {:.1} ms · 丢包 {:.0}% · {:.2} Mbps",
-                        res.min_ms, res.avg_ms, res.max_ms, res.jitter_ms, res.loss_pct, res.est_mbps
+                        "测速完成：{:.1}/{:.1}/{:.1} ms · 抖动 {:.1} ms · 丢包 {:.0}% · ↑ {:.1} Mbps · ↓ {:.1} Mbps",
+                        res.min_ms,
+                        res.avg_ms,
+                        res.max_ms,
+                        res.jitter_ms,
+                        res.loss_pct,
+                        res.up_mbps,
+                        res.down_mbps
                     );
                     if let Some(room) = &mut self.active_room {
                         room.last_speedtest.insert(res.peer_id.clone(), res);
@@ -1476,8 +1482,8 @@ impl OneTableApp {
 
         if let Some(st) = last_test {
             lines.push(format!(
-                "最近测速：{}/{} 包 · {:.1}/{:.1}/{:.1} ms · 抖动 {:.1} ms · 丢包 {:.0}% · {:.2} Mbps",
-                st.received, st.sent, st.min_ms, st.avg_ms, st.max_ms, st.jitter_ms, st.loss_pct, st.est_mbps
+                "最近测速：{}/{} 包 · {:.1}/{:.1}/{:.1} ms · 抖动 {:.1} ms · 丢包 {:.0}% · ↑ {:.1} Mbps · ↓ {:.1} Mbps",
+                st.received, st.sent, st.min_ms, st.avg_ms, st.max_ms, st.jitter_ms, st.loss_pct, st.up_mbps, st.down_mbps
             ));
         }
 
@@ -1669,7 +1675,7 @@ impl OneTableApp {
                             first_peer_id.is_some() && !testing,
                             egui::Button::new(test_label).small(),
                         )
-                        .on_hover_text("发送 30 个探测包，测试延迟/抖动/丢包/吞吐")
+                        .on_hover_text("测试延迟/抖动/丢包以及双向极限上行/下行带宽")
                         .clicked()
                     {
                         test_peer_id = first_peer_id.clone();
