@@ -1,15 +1,19 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::mpsc::Receiver};
 
 use eframe::egui;
 
 use crate::{
     config::LocalConfig,
     direct::{self, DirectInvite},
-    file_transfer::{self, FileTransferManager, TransferDirection, TransferState},
-    kernel::{self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind, TransferSnapshot},
-    remote::{self, ControlMsg, RemoteConfig, ResolutionPreset, PKT_CONTROL_JSON, PKT_FRAME_CHUNK},
-    remote_ui::{self, RemoteViewer, ShareSender},
-    signal::{self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle, StartAction},
+    kernel::{
+        self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind,
+        SpeedtestResult, TransferSnapshot,
+    },
+    logger,
+    signal::{
+        self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle,
+        StartAction,
+    },
     updater::{self, RemoteVersionInfo, UpdateEvent, UpdateHandle},
 };
 
@@ -17,6 +21,9 @@ const ROW_H: f32 = 28.0;
 const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
+const HOME_SIZE: [f32; 2] = [400.0, 390.0];
+const ROOM_SIZE: [f32; 2] = [460.0, 480.0];
+const LOBBY_SIZE: [f32; 2] = [460.0, 460.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -27,9 +34,12 @@ enum Page {
     InRoom,
 }
 
+#[derive(Clone)]
 struct PeerLinkStatus {
     mode: LinkMode,
     rtt_ms: Option<u32>,
+    jitter_ms: u32,
+    loss_pct: f32,
     endpoint: Option<String>,
     stats: TransferSnapshot,
 }
@@ -43,6 +53,7 @@ struct ActiveRoom {
     my_direct_link: String,
     local_nat: NatKind,
     peer_status: HashMap<String, PeerLinkStatus>,
+    last_speedtest: HashMap<String, SpeedtestResult>,
 }
 
 pub struct OneTableApp {
@@ -65,30 +76,18 @@ pub struct OneTableApp {
     p2p: Option<KernelHandle>,
     active_room: Option<ActiveRoom>,
     connecting: bool,
+    speedtesting_peer: Option<String>,
 
-    // Remote screen share & control
-    remote_cfg: RemoteConfig,
-    allow_remote_control: bool,
-    share_sender: Option<ShareSender>,
-    remote_viewer: Option<RemoteViewer>,
-    /// Peers currently sharing their desktop (peer_id -> last activity timestamp).
-    peer_sharing: HashMap<String, std::time::Instant>,
-    /// Optional direct TCP video stream offers (peer_id -> (port, codec, capture, width, height)).
-    peer_stream_offers: HashMap<String, (u16, String, String, u32, u32)>,
+    // Lobby state
+    lobby_rooms: Vec<RoomSummary>,
+    lobby_loading: bool,
+    lobby_rx: Option<Receiver<Result<Vec<RoomSummary>, String>>>,
 
     // Self-updater state
     updater: Option<UpdateHandle>,
     update_checking: bool,
     update_downloading: bool,
     available_update: Option<RemoteVersionInfo>,
-
-    // Direct TCP file transfer
-    file_transfers: FileTransferManager,
-
-    // Online server room lobby
-    lobby_rooms: Vec<RoomSummary>,
-    lobby_loading: bool,
-    lobby_rx: Option<std::sync::mpsc::Receiver<Result<Vec<RoomSummary>, String>>>,
 
     status_text: String,
     status_is_error: bool,
@@ -113,30 +112,32 @@ impl OneTableApp {
             p2p: None,
             active_room: None,
             connecting: false,
-            remote_cfg: RemoteConfig::default(),
-            allow_remote_control: false,
-            share_sender: None,
-            remote_viewer: None,
-            peer_sharing: HashMap::new(),
-            peer_stream_offers: HashMap::new(),
+            speedtesting_peer: None,
+            lobby_rooms: Vec::new(),
+            lobby_loading: false,
+            lobby_rx: None,
             updater: None,
             update_checking: false,
             update_downloading: false,
             available_update: None,
-            file_transfers: FileTransferManager::new(),
-            lobby_rooms: Vec::new(),
-            lobby_loading: false,
-            lobby_rx: None,
             status_text: "就绪".to_string(),
             status_is_error: false,
         }
     }
 
+    fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        let s = msg.into();
+        if is_error {
+            logger::error("ui", &s);
+        }
+        self.status_is_error = is_error;
+        self.status_text = s;
+    }
+
     fn save_nickname(&mut self) -> Option<String> {
         let nick = self.nickname.trim().to_string();
         if nick.is_empty() {
-            self.status_is_error = true;
-            self.status_text = "请先填写昵称".to_string();
+            self.set_status("请先填写昵称", true);
             return None;
         }
         self.nickname = nick.clone();
@@ -144,6 +145,60 @@ impl OneTableApp {
         self.config.save();
         self.status_is_error = false;
         Some(nick)
+    }
+
+    fn resize_viewport(ctx: &egui::Context, size: [f32; 2]) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(size[0], size[1])));
+    }
+
+    fn build_log_context(&self) -> String {
+        let mut s = format!(
+            "信令服务器：{}\n昵称：{}\n",
+            self.config.server_url, self.nickname
+        );
+        if let Some(room) = &self.active_room {
+            let has_v6 = room
+                .self_peer
+                .candidates
+                .iter()
+                .any(|c| c.kind == "ipv6");
+            s.push_str(&format!(
+                "当前模式：{}\n房间：{} ({})\n本机 NAT：{} · 公网 IPv6：{}\n成员数：{}\n",
+                if room.is_direct { "无服务器直连" } else { "信令服务器" },
+                room.summary.name,
+                room.summary.id,
+                room.local_nat.label_zh(),
+                if has_v6 { "有" } else { "无" },
+                room.peers.len() + 1
+            ));
+            for p in &room.peers {
+                let pid = &p.identity.peer_id;
+                let st = room.peer_status.get(pid);
+                let ep = st.and_then(|x| x.endpoint.as_deref()).unwrap_or("—");
+                let rtt = st
+                    .and_then(|x| x.rtt_ms)
+                    .map(|m| format!("{m}ms"))
+                    .unwrap_or_else(|| "—".to_string());
+                s.push_str(&format!(
+                    "  - {} ({}) nat={} v6={} ep={} rtt={}\n",
+                    p.identity.display_name,
+                    pid,
+                    p.network.nat_type,
+                    p.network.has_ipv6,
+                    ep,
+                    rtt
+                ));
+            }
+        }
+        s
+    }
+
+    fn extract_logs(&mut self, ctx: &egui::Context) {
+        let ctx_summary = self.build_log_context();
+        let (err_cnt, report) = logger::export_report(&ctx_summary);
+        ctx.copy_text(report);
+        self.status_is_error = false;
+        self.status_text = format!("已提取日志到剪贴板（含 {err_cnt} 条错误/警告）");
     }
 
     fn start_online_action(&mut self, ctx: &egui::Context, is_host: bool) {
@@ -176,8 +231,7 @@ impl OneTableApp {
         } else {
             let rid = self.join_room_id.trim();
             if rid.is_empty() {
-                self.status_is_error = true;
-                self.status_text = "请输入房间号".to_string();
+                self.set_status("请输入房间号", true);
                 return;
             }
             StartAction::JoinRoom {
@@ -186,14 +240,13 @@ impl OneTableApp {
             }
         };
 
-        // Tear down any previous handle.
         if let Some(prev) = self.signal.take() {
             let _ = prev.cmd_tx.send(SignalCmd::LeaveAndClose);
         }
 
         self.connecting = true;
-        self.status_is_error = false;
-        self.status_text = "正在连接信令服务器…".to_string();
+        logger::info("signal", format!("开始连接信令服务器：{}", self.config.server_url));
+        self.set_status("正在连接信令服务器…", false);
         self.signal = Some(signal::connect_and_enter(
             self.config.server_url.clone(),
             nick,
@@ -211,8 +264,7 @@ impl OneTableApp {
             match direct::decode_link(&raw) {
                 Ok(inv) => Some(inv),
                 Err(e) => {
-                    self.status_is_error = true;
-                    self.status_text = e;
+                    self.set_status(e, true);
                     return;
                 }
             }
@@ -220,7 +272,6 @@ impl OneTableApp {
             None
         };
 
-        // Tear down any previous room/engine.
         if let Some(p2p) = self.p2p.take() {
             let _ = p2p.cmd_tx.send(KernelCmd::Stop);
         }
@@ -294,26 +345,24 @@ impl OneTableApp {
             my_direct_link: String::new(),
             local_nat: NatKind::Unknown,
             peer_status: HashMap::new(),
+            last_speedtest: HashMap::new(),
         });
         self.direct_link_input.clear();
         self.page = Page::InRoom;
-        self.status_is_error = false;
-        self.status_text = "正在探测本机直连地址…".to_string();
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 480.0)));
+        self.set_status("正在探测本机直连地址…", false);
+        Self::resize_viewport(ctx, ROOM_SIZE);
     }
 
     fn add_direct_peer_from_input(&mut self) {
         let raw = self.direct_link_input.trim().to_string();
         if raw.is_empty() {
-            self.status_is_error = true;
-            self.status_text = "请粘贴对方直连链接".to_string();
+            self.set_status("请粘贴对方直连链接", true);
             return;
         }
         let inv = match direct::decode_link(&raw) {
             Ok(i) => i,
             Err(e) => {
-                self.status_is_error = true;
-                self.status_text = e;
+                self.set_status(e, true);
                 return;
             }
         };
@@ -326,8 +375,7 @@ impl OneTableApp {
         }
         if let Some(room) = &mut self.active_room {
             if inv.peer_id == room.self_peer.identity.peer_id {
-                self.status_is_error = true;
-                self.status_text = "不能添加自己的链接".to_string();
+                self.set_status("不能添加自己的链接", true);
                 return;
             }
             room.peers.retain(|p| p.identity.peer_id != inv.peer_id);
@@ -345,61 +393,13 @@ impl OneTableApp {
             });
             room.summary.member_count = room.peers.len() + 1;
             self.direct_link_input.clear();
-            self.status_is_error = false;
-            self.status_text = format!("已添加 {name}，正在尝试直连…");
-        }
-    }
-
-    fn start_send_file_to(&mut self, ctx: &egui::Context, target_peer_id: String) {
-        let Some(path) = file_transfer::pick_file_dialog() else {
-            return;
-        };
-        let peer_name = self
-            .active_room
-            .as_ref()
-            .and_then(|r| {
-                r.peers
-                    .iter()
-                    .find(|p| p.identity.peer_id == target_peer_id)
-                    .map(|p| p.identity.display_name.clone())
-            })
-            .unwrap_or_else(|| "对方".to_string());
-        let id = self.file_transfers.alloc_id();
-        match self
-            .file_transfers
-            .start_send(id, peer_name.clone(), path, ctx.clone())
-        {
-            Ok((port, name, size)) => {
-                if let Some(p2p) = &self.p2p {
-                    remote_ui::send_control(
-                        &p2p.cmd_tx,
-                        &target_peer_id,
-                        &ControlMsg::FileOffer {
-                            id,
-                            name: name.clone(),
-                            size,
-                            port,
-                        },
-                    );
-                }
-                self.status_is_error = false;
-                self.status_text = format!(
-                    "准备发送 {name} ({}) 给 {peer_name}",
-                    file_transfer::format_size(size)
-                );
-            }
-            Err(e) => {
-                self.status_is_error = true;
-                self.status_text = e;
-            }
+            logger::info("direct", format!("添加直连成员：{name}"));
+            self.set_status(format!("已添加 {name}，正在探测通道…"), false);
         }
     }
 
     fn leave_room(&mut self, ctx: &egui::Context) {
-        self.stop_sharing();
-        self.remote_viewer = None;
-        self.peer_sharing.clear();
-        self.peer_stream_offers.clear();
+        self.speedtesting_peer = None;
         if let Some(p2p) = self.p2p.take() {
             let _ = p2p.cmd_tx.send(KernelCmd::Stop);
         }
@@ -409,377 +409,23 @@ impl OneTableApp {
         self.active_room = None;
         self.connecting = false;
         self.page = Page::Home;
-        self.status_is_error = false;
-        self.status_text = "已离开房间".to_string();
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 320.0)));
+        logger::info("room", "已离开房间");
+        self.set_status("已离开房间", false);
+        Self::resize_viewport(ctx, HOME_SIZE);
     }
 
-    fn stop_sharing(&mut self) {
-        if let Some(sender) = self.share_sender.take() {
-            if let Some(p2p) = &self.p2p {
-                remote_ui::send_control(&p2p.cmd_tx, &sender.target_peer_id, &ControlMsg::StopShare);
-            }
-            sender.stop();
+    fn run_speedtest_for(&mut self, peer_id: String) {
+        if self.speedtesting_peer.is_some() {
+            return;
         }
-    }
-
-    fn start_sharing_to(&mut self, target_peer_id: String) {
-        self.stop_sharing();
-        let Some(p2p) = &self.p2p else {
-            return;
-        };
-        let sender = ShareSender::start(target_peer_id, self.remote_cfg, p2p.cmd_tx.clone());
-        self.share_sender = Some(sender);
-        self.status_is_error = false;
-        self.status_text = format!(
-            "共享中 · {} {}fps {}Mbps",
-            self.remote_cfg.resolution.label(),
-            self.remote_cfg.fps,
-            self.remote_cfg.bitrate_mbps
-        );
-    }
-
-    fn open_remote_viewer(&mut self, ctx: &egui::Context, peer_id: String) {
-        let peer_name = self
-            .active_room
-            .as_ref()
-            .and_then(|r| {
-                r.peers
-                    .iter()
-                    .find(|p| p.identity.peer_id == peer_id)
-                    .map(|p| p.identity.display_name.clone())
-            })
-            .unwrap_or_else(|| "对方".to_string());
-        let stream_offer = self.peer_stream_offers.get(&peer_id).and_then(|(port, codec, capture, w, h)| {
-            let ip = self
-                .active_room
-                .as_ref()
-                .and_then(|r| r.peer_status.get(&peer_id))
-                .and_then(|s| s.endpoint.as_deref())
-                .and_then(|ep| ep.parse::<std::net::SocketAddr>().ok())
-                .map(|sa| sa.ip())?;
-            Some((ip, *port, codec.clone(), capture.clone(), *w, *h))
-        });
-        self.remote_viewer = Some(RemoteViewer::new(
-            peer_id,
-            peer_name,
-            self.remote_cfg,
-            ctx.clone(),
-            stream_offer,
-        ));
-    }
-
-    fn render_remote_viewer(&mut self, ctx: &egui::Context) {
-        let Some(viewer) = self.remote_viewer.as_mut() else {
-            return;
-        };
-        let title = format!("远程画面 · {}", viewer.peer_name);
-        let peer_id = viewer.from_peer_id.clone();
-        let mut close_viewer = false;
-        let mut cfg_changed = false;
-        let mut toggle_fullscreen = false;
-        let mut pending_move: Option<(f32, f32)> = None;
-        let mut pending_inputs: Vec<ControlMsg> = Vec::new();
-        let mut cfg_copy = viewer.cfg;
-        let mut ctrl_enabled = viewer.control_enabled;
-        let is_fullscreen = viewer.fullscreen;
-        let mut live_fps = viewer.live_fps;
-        let mut live_kbps = viewer.live_kbps;
-        let mut live_decode_ms = viewer.live_decode_ms;
-        let transport_label = viewer.transport_label.clone();
-
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("onetable_remote_viewer"),
-            egui::ViewportBuilder::default()
-                .with_title(title)
-                .with_inner_size([1120.0, 670.0])
-                .with_min_inner_size([480.0, 320.0]),
-            |vctx, _class| {
-                if vctx.input(|i| i.viewport().close_requested()) {
-                    close_viewer = true;
-                }
-                // F11 toggles fullscreen cleanly
-                if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
-                    toggle_fullscreen = true;
-                }
-
-                // Upload newest background-decoded frame (zero UI blocking)
-                viewer.poll_decoded_frame(vctx);
-                live_fps = viewer.live_fps;
-                live_kbps = viewer.live_kbps;
-                live_decode_ms = viewer.live_decode_ms;
-                let tex_id = viewer.texture.as_ref().map(|t| (t.id(), t.size()));
-
-                let hover_top = is_fullscreen
-                    && vctx
-                        .input(|i| i.pointer.hover_pos())
-                        .map(|p| p.y < 46.0)
-                        .unwrap_or(false);
-                let mut bar_rect: Option<egui::Rect> = None;
-
-                let render_controls = |ui: &mut egui::Ui,
-                                       cfg_copy: &mut RemoteConfig,
-                                       cfg_changed: &mut bool,
-                                       ctrl_enabled: &mut bool,
-                                       toggle_fullscreen: &mut bool,
-                                       close_viewer: &mut bool,
-                                       dark: bool| {
-                    let fg = if dark {
-                        egui::Color32::from_rgb(230, 232, 236)
-                    } else {
-                        egui::Color32::from_rgb(82, 82, 91)
-                    };
-                    egui::ComboBox::from_id_salt("rv_res")
-                        .width(62.0)
-                        .selected_text(cfg_copy.resolution.label())
-                        .show_ui(ui, |ui| {
-                            for r in ResolutionPreset::ALL {
-                                if ui
-                                    .selectable_value(&mut cfg_copy.resolution, r, r.label())
-                                    .changed()
-                                {
-                                    *cfg_changed = true;
-                                }
-                            }
-                        });
-
-                    egui::ComboBox::from_id_salt("rv_fps")
-                        .width(68.0)
-                        .selected_text(format!("{} fps", cfg_copy.fps))
-                        .show_ui(ui, |ui| {
-                            for f in RemoteConfig::FPS_OPTIONS {
-                                if ui
-                                    .selectable_value(&mut cfg_copy.fps, f, format!("{f} fps"))
-                                    .changed()
-                                {
-                                    *cfg_changed = true;
-                                }
-                            }
-                        });
-
-                    egui::ComboBox::from_id_salt("rv_br")
-                        .width(74.0)
-                        .selected_text(format!("{} Mbps", cfg_copy.bitrate_mbps))
-                        .show_ui(ui, |ui| {
-                            for b in RemoteConfig::BITRATE_OPTIONS {
-                                if ui
-                                    .selectable_value(
-                                        &mut cfg_copy.bitrate_mbps,
-                                        b,
-                                        format!("{b} Mbps"),
-                                    )
-                                    .changed()
-                                {
-                                    *cfg_changed = true;
-                                }
-                            }
-                        });
-
-                    ui.checkbox(ctrl_enabled, egui::RichText::new("控制").color(fg));
-
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{transport_label} · {live_fps} fps · {:.1} Mbps · {live_decode_ms}ms",
-                            live_kbps as f32 / 1000.0
-                        ))
-                        .size(11.5)
-                        .monospace()
-                        .color(fg),
-                    );
-
-                    if ui
-                        .small_button(if is_fullscreen { "退出全屏" } else { "全屏" })
-                        .on_hover_text("F11")
-                        .clicked()
-                    {
-                        *toggle_fullscreen = true;
-                    }
-                    if ui.small_button("断开").clicked() {
-                        *close_viewer = true;
-                    }
-                };
-
-                if !is_fullscreen {
-                    let resp = egui::TopBottomPanel::top("rv_bar")
-                        .exact_height(34.0)
-                        .show_separator_line(false)
-                        .frame(
-                            egui::Frame::NONE
-                                .fill(egui::Color32::from_rgb(245, 245, 245))
-                                .inner_margin(egui::Margin::symmetric(10, 4)),
-                        )
-                        .show(vctx, |ui| {
-                            ui.horizontal_centered(|ui| {
-                                render_controls(
-                                    ui,
-                                    &mut cfg_copy,
-                                    &mut cfg_changed,
-                                    &mut ctrl_enabled,
-                                    &mut toggle_fullscreen,
-                                    &mut close_viewer,
-                                    false,
-                                );
-                            });
-                        });
-                    bar_rect = Some(resp.response.rect);
-                }
-
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
-                    .show(vctx, |ui| {
-                        let Some((tid, tsize)) = tex_id else {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    egui::RichText::new("等待画面传输…")
-                                        .color(egui::Color32::from_rgb(180, 180, 190)),
-                                );
-                            });
-                            return;
-                        };
-
-                        let avail = ui.available_size();
-                        let aspect = tsize[0].max(1) as f32 / tsize[1].max(1) as f32;
-                        let draw_size = if avail.x / avail.y > aspect {
-                            egui::vec2(avail.y * aspect, avail.y)
-                        } else {
-                            egui::vec2(avail.x, avail.x / aspect)
-                        };
-
-                        let (rect, _resp) =
-                            ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
-                        let img_rect = egui::Rect::from_center_size(rect.center(), draw_size);
-                        ui.painter().image(
-                            tid,
-                            img_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-
-                        // Edge-reveal translucent HUD bar when in fullscreen
-                        if hover_top {
-                            let area_resp = egui::Area::new(egui::Id::new("rv_fs_hud"))
-                                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0))
-                                .order(egui::Order::Foreground)
-                                .show(vctx, |ui| {
-                                    egui::Frame::NONE
-                                        .fill(egui::Color32::from_rgba_unmultiplied(18, 18, 22, 215))
-                                        .corner_radius(egui::CornerRadius::same(6))
-                                        .inner_margin(egui::Margin::symmetric(12, 6))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                render_controls(
-                                                    ui,
-                                                    &mut cfg_copy,
-                                                    &mut cfg_changed,
-                                                    &mut ctrl_enabled,
-                                                    &mut toggle_fullscreen,
-                                                    &mut close_viewer,
-                                                    true,
-                                                );
-                                            });
-                                        });
-                                });
-                            bar_rect = Some(area_resp.response.rect);
-                        }
-
-                        if ctrl_enabled {
-                            let pointer_pos = vctx.input(|i| i.pointer.hover_pos());
-                            let over_bar = match (pointer_pos, bar_rect) {
-                                (Some(p), Some(br)) => br.contains(p),
-                                _ => false,
-                            };
-
-                            if !over_bar {
-                                if let Some(pos) = pointer_pos {
-                                    if img_rect.contains(pos) {
-                                        let nx = ((pos.x - img_rect.left()) / img_rect.width())
-                                            .clamp(0.0, 1.0);
-                                        let ny = ((pos.y - img_rect.top()) / img_rect.height())
-                                            .clamp(0.0, 1.0);
-                                        if vctx.input(|i| i.pointer.delta().length_sq() > 0.01) {
-                                            pending_move = Some((nx, ny));
-                                        }
-                                    }
-                                }
-
-                                let events = vctx.input(|i| i.events.clone());
-                                for ev in events {
-                                    match ev {
-                                        egui::Event::PointerButton {
-                                            pos,
-                                            button,
-                                            pressed,
-                                            ..
-                                        } => {
-                                            if img_rect.contains(pos) {
-                                                let btn = match button {
-                                                    egui::PointerButton::Primary => 0,
-                                                    egui::PointerButton::Secondary => 1,
-                                                    egui::PointerButton::Middle => 2,
-                                                    _ => continue,
-                                                };
-                                                pending_inputs.push(ControlMsg::MouseButton {
-                                                    button: btn,
-                                                    down: pressed,
-                                                });
-                                            }
-                                        }
-                                        egui::Event::MouseWheel { unit, delta, .. } => {
-                                            if delta.y.abs() > 0.0 {
-                                                let wheel = match unit {
-                                                    egui::MouseWheelUnit::Line => delta.y * 120.0,
-                                                    egui::MouseWheelUnit::Point => delta.y * 2.5,
-                                                    egui::MouseWheelUnit::Page => delta.y * 360.0,
-                                                };
-                                                pending_inputs
-                                                    .push(ControlMsg::MouseWheel { delta_y: wheel });
-                                            }
-                                        }
-                                        egui::Event::Key { key, pressed, .. } => {
-                                            if key == egui::Key::F11 {
-                                                continue;
-                                            }
-                                            if let Some(vk) = remote_ui::egui_key_to_vk(key) {
-                                                pending_inputs.push(ControlMsg::Key {
-                                                    vk,
-                                                    down: pressed,
-                                                });
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    });
-
-                if toggle_fullscreen {
-                    let next_fs = !is_fullscreen;
-                    viewer.fullscreen = next_fs;
-                    vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next_fs));
-                }
-            },
-        );
-
-        viewer.cfg = cfg_copy;
-        viewer.control_enabled = ctrl_enabled;
         if let Some(p2p) = &self.p2p {
-            if cfg_changed {
-                remote_ui::send_control(&p2p.cmd_tx, &peer_id, &ControlMsg::SetConfig(cfg_copy));
-            }
-            if let Some((nx, ny)) = pending_move {
-                remote_ui::send_control(&p2p.cmd_tx, &peer_id, &ControlMsg::MouseMove { nx, ny });
-            }
-            for msg in pending_inputs {
-                remote_ui::send_control(&p2p.cmd_tx, &peer_id, &msg);
-            }
-        }
-        if close_viewer {
-            self.remote_viewer = None;
+            let _ = p2p.cmd_tx.send(KernelCmd::RunSpeedtest(peer_id.clone()));
+            self.speedtesting_peer = Some(peer_id);
+            self.set_status("正在测试连接质量（30 包）…", false);
         }
     }
 
-    fn poll_signal(&mut self, ctx: &egui::Context) {
+    fn poll_signal_and_kernel(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
         if let Some(handle) = &self.signal {
             while let Ok(ev) = handle.evt_rx.try_recv() {
@@ -791,8 +437,7 @@ impl OneTableApp {
             match ev {
                 SignalEvent::Connecting => {
                     self.connecting = true;
-                    self.status_is_error = false;
-                    self.status_text = "正在连接信令服务器…".to_string();
+                    self.set_status("正在连接信令服务器…", false);
                 }
                 SignalEvent::RoomJoined {
                     room,
@@ -800,17 +445,20 @@ impl OneTableApp {
                     peers,
                 } => {
                     self.connecting = false;
-                    self.status_is_error = false;
-                    self.status_text = format!("心跳保持中 · 房间 {}（{} 人）", room.id, peers.len() + 1);
+                    logger::info(
+                        "signal",
+                        format!("已进入房间 {}（{}），成员 {} 人", room.name, room.id, peers.len() + 1),
+                    );
+                    self.set_status(
+                        format!("连接保持中 · 房间 {}（{} 人）", room.id, peers.len() + 1),
+                        false,
+                    );
 
-                    // Start lightweight UDP P2P heartbeat engine ONLY (all features remain OFF).
                     if let Some(old_p2p) = self.p2p.take() {
                         let _ = old_p2p.cmd_tx.send(KernelCmd::Stop);
                     }
-                    let p2p_handle = kernel::start_kernel(
-                        self_peer.identity.peer_id.clone(),
-                        ctx.clone(),
-                    );
+                    let p2p_handle =
+                        kernel::start_kernel(self_peer.identity.peer_id.clone(), ctx.clone());
                     for p in &peers {
                         if !p.candidates.is_empty() {
                             let _ = p2p_handle.cmd_tx.send(KernelCmd::UpdatePeer {
@@ -831,9 +479,10 @@ impl OneTableApp {
                         my_direct_link: String::new(),
                         local_nat: NatKind::Unknown,
                         peer_status: HashMap::new(),
+                        last_speedtest: HashMap::new(),
                     });
                     self.page = Page::InRoom;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 460.0)));
+                    Self::resize_viewport(ctx, ROOM_SIZE);
                 }
                 SignalEvent::PeerJoined(peer) => {
                     if let Some(p2p) = &self.p2p {
@@ -846,26 +495,26 @@ impl OneTableApp {
                         }
                     }
                     if let Some(room) = &mut self.active_room {
-                        room.peers.retain(|p| p.identity.peer_id != peer.identity.peer_id);
+                        room.peers
+                            .retain(|p| p.identity.peer_id != peer.identity.peer_id);
                         let name = peer.identity.display_name.clone();
                         room.peers.push(peer);
                         room.summary.member_count = room.peers.len() + 1;
-                        self.status_is_error = false;
-                        self.status_text = format!("{name} 加入房间");
+                        logger::info("room", format!("{name} 加入房间"));
+                        self.set_status(format!("{name} 加入房间"), false);
                     }
                 }
                 SignalEvent::PeerLeft(peer_id) => {
-                    self.peer_sharing.remove(&peer_id);
-                    self.peer_stream_offers.remove(&peer_id);
                     if let Some(p2p) = &self.p2p {
                         let _ = p2p.cmd_tx.send(KernelCmd::RemovePeer(peer_id.clone()));
                     }
                     if let Some(room) = &mut self.active_room {
                         room.peers.retain(|p| p.identity.peer_id != peer_id);
                         room.peer_status.remove(&peer_id);
+                        room.last_speedtest.remove(&peer_id);
                         room.summary.member_count = room.peers.len() + 1;
-                        self.status_is_error = false;
-                        self.status_text = "有成员离开房间".to_string();
+                        logger::info("room", format!("成员离开：{peer_id}"));
+                        self.set_status("有成员离开房间", false);
                     }
                 }
                 SignalEvent::PeerCandidatesUpdated {
@@ -880,7 +529,11 @@ impl OneTableApp {
                         });
                     }
                     if let Some(room) = &mut self.active_room {
-                        if let Some(p) = room.peers.iter_mut().find(|p| p.identity.peer_id == peer_id) {
+                        if let Some(p) = room
+                            .peers
+                            .iter_mut()
+                            .find(|p| p.identity.peer_id == peer_id)
+                        {
                             p.candidates = candidates;
                         }
                     }
@@ -902,14 +555,12 @@ impl OneTableApp {
                     self.active_room = None;
                     self.connecting = false;
                     self.page = Page::Home;
-                    self.status_is_error = true;
-                    self.status_text = reason;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 320.0)));
+                    self.set_status(reason, true);
+                    Self::resize_viewport(ctx, HOME_SIZE);
                 }
                 SignalEvent::Error(msg) => {
                     self.connecting = false;
-                    self.status_is_error = true;
-                    self.status_text = msg;
+                    self.set_status(msg, true);
                 }
                 SignalEvent::Disconnected(reason) => {
                     if let Some(p2p) = self.p2p.take() {
@@ -920,18 +571,19 @@ impl OneTableApp {
                     if self.active_room.is_some() {
                         self.active_room = None;
                         self.page = Page::Home;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 320.0)));
+                        Self::resize_viewport(ctx, HOME_SIZE);
                     }
                     if !self.status_is_error {
+                        logger::info("signal", &reason);
                         self.status_text = reason;
                     }
                 }
             }
         }
 
-        // Poll local P2P UDP heartbeat events
+        // Poll tokio UDP transport kernel events
         let mut p2p_events = Vec::new();
-        if let Some(p2p) = &self.p2p {
+        if let Some(p2p) = &mut self.p2p {
             while let Ok(ev) = p2p.evt_rx.try_recv() {
                 p2p_events.push(ev);
             }
@@ -958,10 +610,9 @@ impl OneTableApp {
                                 candidates: cands,
                             };
                             room.my_direct_link = direct::encode_link(&inv);
-                            self.status_is_error = false;
-                            self.status_text = format!(
-                                "直连链接已生成 · 本机 {}",
-                                nat_kind.label_zh()
+                            self.set_status(
+                                format!("直连链接已生成 · 本机 {}", nat_kind.label_zh()),
+                                false,
                             );
                         }
                     }
@@ -970,6 +621,8 @@ impl OneTableApp {
                     peer_id,
                     mode,
                     rtt_ms,
+                    jitter_ms,
+                    loss_pct,
                     endpoint,
                     stats,
                 } => {
@@ -986,6 +639,8 @@ impl OneTableApp {
                             PeerLinkStatus {
                                 mode,
                                 rtt_ms,
+                                jitter_ms,
+                                loss_pct,
                                 endpoint,
                                 stats,
                             },
@@ -997,21 +652,22 @@ impl OneTableApp {
                                 .find(|p| p.identity.peer_id == peer_id)
                                 .map(|p| p.identity.display_name.as_str())
                                 .unwrap_or("成员");
-                            self.status_is_error = false;
                             let kind = match mode_copy {
-                                LinkMode::Direct { channel: ChannelKind::Lan } => "已连接（局域网）",
-                                LinkMode::Direct { channel: ChannelKind::Ipv6 } => "已连接（IPv6）",
-                                LinkMode::Direct { channel: ChannelKind::P2p } => "已连接（P2P）",
-                                LinkMode::Relay { .. } => "已中继连接",
-                                LinkMode::Probing => "连接中",
+                                LinkMode::Direct { channel: ChannelKind::Lan } => "局域网",
+                                LinkMode::Direct { channel: ChannelKind::Ipv6 } => "IPv6",
+                                LinkMode::Direct { channel: ChannelKind::P2p } => "P2P",
+                                LinkMode::Relay { .. } => "中继",
+                                LinkMode::Probing => "探测中",
                             };
-                            self.status_text = match rtt_ms {
-                                Some(ms) => format!("{kind} {name}（{ms} ms）"),
-                                None => format!("{kind} {name}"),
+                            let msg = match rtt_ms {
+                                Some(ms) => format!("已连接（{kind}）{name} · {ms} ms"),
+                                None => format!("已连接（{kind}）{name}"),
                             };
+                            logger::info("kernel", &msg);
+                            self.set_status(msg, false);
                         } else if !alive && was_alive {
-                            self.status_is_error = false;
-                            self.status_text = "连接中断，重连中…".to_string();
+                            logger::warn("kernel", format!("与 {peer_id} 连接中断，正在重连"));
+                            self.set_status("连接中断，正在重连…", false);
                         }
                     }
                 }
@@ -1019,168 +675,23 @@ impl OneTableApp {
                     if let Some(p2p) = &self.p2p {
                         let _ = p2p.cmd_tx.send(KernelCmd::RefreshCandidates);
                     }
-                    self.status_is_error = false;
-                    self.status_text = "检测到通道中断，正在刷新地址重连…".to_string();
+                    self.set_status("检测到通道中断，正在刷新候选地址…", false);
                 }
-                KernelEvent::DataReceived {
-                    from_peer_id,
-                    payload,
-                    ..
-                } => {
-                    if payload.first().copied() == Some(PKT_FRAME_CHUNK) {
-                        // Mark peer as actively sharing; NEVER auto-popup the viewer window!
-                        let first_seen = !self.peer_sharing.contains_key(&from_peer_id);
-                        self.peer_sharing
-                            .insert(from_peer_id.clone(), std::time::Instant::now());
-                        if first_seen {
-                            ctx.request_repaint();
-                        }
-                        if let Some(viewer) = &mut self.remote_viewer {
-                            if viewer.from_peer_id == from_peer_id {
-                                viewer.push_chunk(&payload);
-                            }
-                        }
-                    } else if payload.first().copied() == Some(PKT_CONTROL_JSON) {
-                        if let Some(msg) = remote::decode_control(&payload) {
-                            match msg {
-                                ControlMsg::SetConfig(next_cfg) => {
-                                    self.remote_cfg = next_cfg;
-                                    if let Some(sender) = &self.share_sender {
-                                        sender.update_config(next_cfg);
-                                    }
-                                    self.status_is_error = false;
-                                    self.status_text = format!(
-                                        "远端已调整：{} {}fps {}Mbps",
-                                        next_cfg.resolution.label(),
-                                        next_cfg.fps,
-                                        next_cfg.bitrate_mbps
-                                    );
-                                }
-                                ControlMsg::StartShare => {
-                                    self.peer_sharing
-                                        .insert(from_peer_id.clone(), std::time::Instant::now());
-                                    let name = self
-                                        .active_room
-                                        .as_ref()
-                                        .and_then(|r| {
-                                            r.peers
-                                                .iter()
-                                                .find(|p| p.identity.peer_id == from_peer_id)
-                                                .map(|p| p.identity.display_name.as_str())
-                                        })
-                                        .unwrap_or("对方");
-                                    self.status_is_error = false;
-                                    self.status_text = format!("{name} 正在共享桌面，点击图标观看");
-                                }
-                                ControlMsg::StopShare => {
-                                    self.peer_sharing.remove(&from_peer_id);
-                                    self.peer_stream_offers.remove(&from_peer_id);
-                                    if self.remote_viewer.as_ref().map(|v| v.from_peer_id.as_str())
-                                        == Some(from_peer_id.as_str())
-                                    {
-                                        self.remote_viewer = None;
-                                        self.status_is_error = false;
-                                        self.status_text = "对方已停止共享".to_string();
-                                    }
-                                }
-                                ControlMsg::StreamOffer {
-                                    port,
-                                    codec,
-                                    capture,
-                                    width,
-                                    height,
-                                } => {
-                                    self.peer_sharing
-                                        .insert(from_peer_id.clone(), std::time::Instant::now());
-                                    self.peer_stream_offers.insert(
-                                        from_peer_id.clone(),
-                                        (port, codec, capture, width, height),
-                                    );
-                                }
-                                ControlMsg::FileOffer {
-                                    id,
-                                    name,
-                                    size,
-                                    port,
-                                } => {
-                                    let endpoint_ip = self
-                                        .active_room
-                                        .as_ref()
-                                        .and_then(|r| r.peer_status.get(&from_peer_id))
-                                        .and_then(|s| s.endpoint.as_deref())
-                                        .and_then(|ep| ep.parse::<std::net::SocketAddr>().ok())
-                                        .map(|sa| sa.ip());
-                                    let peer_name = self
-                                        .active_room
-                                        .as_ref()
-                                        .and_then(|r| {
-                                            r.peers
-                                                .iter()
-                                                .find(|p| p.identity.peer_id == from_peer_id)
-                                                .map(|p| p.identity.display_name.clone())
-                                        })
-                                        .unwrap_or_else(|| "对方".to_string());
-                                    if let Some(ip) = endpoint_ip {
-                                        self.file_transfers.pending_offers.push(
-                                            file_transfer::PendingOffer {
-                                                id,
-                                                from_peer_id: from_peer_id.clone(),
-                                                peer_name: peer_name.clone(),
-                                                peer_ip: ip,
-                                                port,
-                                                file_name: name.clone(),
-                                                total: size,
-                                            },
-                                        );
-                                        self.status_is_error = false;
-                                        self.status_text = format!(
-                                            "{peer_name} 发来文件：{name} ({})，请选择保存位置",
-                                            file_transfer::format_size(size)
-                                        );
-                                    } else {
-                                        if let Some(p2p) = &self.p2p {
-                                            remote_ui::send_control(
-                                                &p2p.cmd_tx,
-                                                &from_peer_id,
-                                                &ControlMsg::FileReject { id },
-                                            );
-                                        }
-                                        self.status_is_error = true;
-                                        self.status_text = "未获取对方直连地址，无法接收文件".to_string();
-                                    }
-                                }
-                                ControlMsg::FileReject { id } => {
-                                    if let Some(item) =
-                                        self.file_transfers.items.iter_mut().find(|i| i.id == id)
-                                    {
-                                        item.state = TransferState::Failed("对方无法直连".to_string());
-                                    }
-                                }
-                                other => {
-                                    if self.allow_remote_control && self.share_sender.is_some() {
-                                        remote::input::apply_input(&other);
-                                    }
-                                }
-                            }
-                        }
+                KernelEvent::SpeedtestDone(res) => {
+                    if self.speedtesting_peer.as_deref() == Some(res.peer_id.as_str()) {
+                        self.speedtesting_peer = None;
                     }
+                    let summary = format!(
+                        "测速完成：{:.1}/{:.1}/{:.1} ms · 抖动 {:.1} ms · 丢包 {:.0}% · {:.2} Mbps",
+                        res.min_ms, res.avg_ms, res.max_ms, res.jitter_ms, res.loss_pct, res.est_mbps
+                    );
+                    if let Some(room) = &mut self.active_room {
+                        room.last_speedtest.insert(res.peer_id.clone(), res);
+                    }
+                    self.set_status(summary, false);
                 }
             }
         }
-    }
-
-    fn fixed_input(ui: &mut egui::Ui, value: &mut String, width: f32, hint: &str, password: bool) -> egui::Response {
-        ui.add_sized(
-            [width, ROW_H],
-            egui::TextEdit::singleline(value)
-                .password(password)
-                .hint_text(hint)
-                .vertical_align(egui::Align::Center),
-        )
-    }
-
-    fn fixed_label(ui: &mut egui::Ui, text: &str, width: f32) {
-        ui.add_sized([width, ROW_H], egui::Label::new(text).selectable(false));
     }
 
     fn poll_updater(&mut self, ctx: &egui::Context) {
@@ -1196,38 +707,36 @@ impl OneTableApp {
                     self.update_checking = false;
                     self.available_update = None;
                     self.updater = None;
-                    self.status_is_error = false;
-                    self.status_text = format!("已是最新版本 v{}", updater::LOCAL_VERSION);
+                    self.set_status(format!("已是最新版本 v{}", updater::LOCAL_VERSION), false);
                 }
                 UpdateEvent::Available(info) => {
                     self.update_checking = false;
                     self.updater = None;
-                    self.status_is_error = false;
-                    self.status_text = if info.notes.is_empty() {
-                        format!("发现新版本 v{}，点击「更新」安装", info.version)
-                    } else {
-                        format!("发现新版本：{}", info.notes)
-                    };
+                    self.set_status(
+                        if info.notes.is_empty() {
+                            format!("发现新版本 v{}", info.version)
+                        } else {
+                            format!("发现新版本：{}", info.notes)
+                        },
+                        false,
+                    );
                     self.available_update = Some(info);
                 }
                 UpdateEvent::Downloading => {
                     self.update_downloading = true;
-                    self.status_is_error = false;
-                    self.status_text = "正在下载更新…".to_string();
+                    self.set_status("正在下载更新…", false);
                 }
                 UpdateEvent::ReadyToRestart => {
                     self.update_downloading = false;
                     self.updater = None;
-                    self.status_is_error = false;
-                    self.status_text = "更新已就绪，正在重启…".to_string();
+                    self.set_status("更新已就绪，正在重启…", false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 UpdateEvent::Error(msg) => {
                     self.update_checking = false;
                     self.update_downloading = false;
                     self.updater = None;
-                    self.status_is_error = true;
-                    self.status_text = msg;
+                    self.set_status(msg, true);
                 }
             }
         }
@@ -1238,8 +747,7 @@ impl OneTableApp {
             return;
         }
         self.update_checking = true;
-        self.status_is_error = false;
-        self.status_text = "正在检查更新…".to_string();
+        self.set_status("正在检查更新…", false);
         self.updater = Some(updater::check_update(ctx.clone()));
     }
 
@@ -1253,9 +761,78 @@ impl OneTableApp {
             .map(|u| u.download_url.clone())
             .unwrap_or_default();
         self.update_downloading = true;
-        self.status_is_error = false;
-        self.status_text = "正在下载更新…".to_string();
+        self.set_status("正在下载更新…", false);
         self.updater = Some(updater::download_and_install(url, ctx.clone()));
+    }
+
+    fn open_lobby(&mut self, ctx: &egui::Context) {
+        if self.save_nickname().is_none() {
+            return;
+        }
+        self.page = Page::Lobby;
+        Self::resize_viewport(ctx, LOBBY_SIZE);
+        self.refresh_lobby(ctx);
+    }
+
+    fn refresh_lobby(&mut self, ctx: &egui::Context) {
+        self.lobby_loading = true;
+        self.set_status("正在刷新房间大厅…", false);
+        self.lobby_rx = Some(signal::fetch_rooms(
+            self.config.server_url.clone(),
+            ctx.clone(),
+        ));
+    }
+
+    fn poll_lobby(&mut self) {
+        let Some(rx) = &self.lobby_rx else {
+            return;
+        };
+        if let Ok(res) = rx.try_recv() {
+            self.lobby_loading = false;
+            self.lobby_rx = None;
+            match res {
+                Ok(rooms) => {
+                    self.set_status(format!("大厅共 {} 个房间", rooms.len()), false);
+                    self.lobby_rooms = rooms;
+                }
+                Err(e) => self.set_status(e, true),
+            }
+        }
+    }
+
+    fn fixed_input(
+        ui: &mut egui::Ui,
+        value: &mut String,
+        width: f32,
+        hint: &str,
+        password: bool,
+    ) -> egui::Response {
+        ui.add_sized(
+            [width, ROW_H],
+            egui::TextEdit::singleline(value)
+                .password(password)
+                .hint_text(hint)
+                .vertical_align(egui::Align::Center),
+        )
+    }
+
+    fn fixed_label(ui: &mut egui::Ui, text: &str, width: f32) {
+        ui.add_sized([width, ROW_H], egui::Label::new(text).selectable(false));
+    }
+
+    fn render_section_header(ui: &mut egui::Ui, label: &str) {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(11.5)
+                        .strong()
+                        .color(egui::Color32::from_rgb(82, 82, 91)),
+                );
+            },
+        );
     }
 
     fn render_top_bar(
@@ -1265,14 +842,13 @@ impl OneTableApp {
         show_back: bool,
         show_settings: bool,
     ) {
-        let do_check_update = false;
         let mut do_install_update = false;
         let has_update = self.available_update.is_some();
-        let checking = self.update_checking;
         let downloading = self.update_downloading;
 
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(34.0).show_separator_line(false)
+            .exact_height(34.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(245, 245, 245))
@@ -1282,51 +858,46 @@ impl OneTableApp {
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new(title).strong().size(13.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if show_back && ui.add_sized([46.0, 22.0], egui::Button::new("返回")).clicked() {
+                        if show_back
+                            && ui.add_sized([46.0, 22.0], egui::Button::new("返回")).clicked()
+                        {
                             if self.page == Page::Settings {
                                 self.server_url = self.config.server_url.clone();
                             }
                             self.connecting = false;
                             self.page = Page::Home;
-                            self.status_is_error = false;
-                            self.status_text = "就绪".to_string();
+                            self.set_status("就绪", false);
+                            Self::resize_viewport(ctx, HOME_SIZE);
                         }
-                        if show_settings && ui.add_sized([46.0, 22.0], egui::Button::new("设置")).clicked() {
+                        if show_settings
+                            && ui.add_sized([46.0, 22.0], egui::Button::new("设置")).clicked()
+                        {
                             self.server_url = self.config.server_url.clone();
                             self.page = Page::Settings;
                         }
-                        if show_settings {
-                            if has_update {
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(if downloading { "更新中" } else { "有更新" })
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .fill(egui::Color32::from_rgb(22, 163, 74));
-                                if ui.add_enabled(!downloading, btn).clicked() {
-                                    do_install_update = true;
-                                }
-                            } else if checking {
-                                ui.label(
-                                    egui::RichText::new("检查中…")
-                                        .size(11.0)
-                                        .color(egui::Color32::GRAY),
-                                );
+                        if show_settings && has_update {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(if downloading { "更新中" } else { "有更新" })
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(22, 163, 74));
+                            if ui.add_enabled(!downloading, btn).clicked() {
+                                do_install_update = true;
                             }
                         }
                     });
                 });
             });
 
-        if do_check_update {
-            self.trigger_check_update(ctx);
-        } else if do_install_update {
+        if do_install_update {
             self.trigger_install_update(ctx);
         }
     }
 
     fn render_status_bar(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(24.0).show_separator_line(false)
+            .exact_height(24.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(240, 240, 240))
@@ -1344,60 +915,191 @@ impl OneTableApp {
             });
     }
 
-    fn render_section_header(ui: &mut egui::Ui, label: &str) {
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 18.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(11.5)
-                        .strong()
-                        .color(egui::Color32::from_rgb(82, 82, 91)),
-                );
+    fn render_home(&mut self, ctx: &egui::Context) {
+        self.render_top_bar(ctx, "oneTable", false, true);
+        self.render_status_bar(ctx);
 
-            },
-        );
-    }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(14, 14)),
+            )
+            .show(ctx, |ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let card_pad = 12.0;
+                let inner_w = (ui.available_width() - card_pad * 2.0).max(180.0);
 
-    fn open_lobby(&mut self, ctx: &egui::Context) {
-        if self.save_nickname().is_none() {
-            return;
-        }
-        self.page = Page::Lobby;
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(440.0, 460.0)));
-        self.refresh_lobby(ctx);
-    }
+                // 1. Identity card
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 10))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                Self::fixed_label(ui, "昵称", LABEL_W);
+                                let input_w = (inner_w - LABEL_W - gap).max(80.0);
+                                Self::fixed_input(
+                                    ui,
+                                    &mut self.nickname,
+                                    input_w,
+                                    "输入显示昵称",
+                                    false,
+                                );
+                            },
+                        );
+                    });
 
-    fn refresh_lobby(&mut self, ctx: &egui::Context) {
-        self.lobby_loading = true;
-        self.status_is_error = false;
-        self.status_text = "正在刷新房间大厅…".to_string();
-        self.lobby_rx = Some(signal::fetch_rooms(
-            self.config.server_url.clone(),
-            ctx.clone(),
-        ));
-    }
+                ui.add_space(12.0);
 
-    fn poll_lobby(&mut self) {
-        let Some(rx) = &self.lobby_rx else {
-            return;
-        };
-        if let Ok(res) = rx.try_recv() {
-            self.lobby_loading = false;
-            self.lobby_rx = None;
-            match res {
-                Ok(rooms) => {
-                    self.status_is_error = false;
-                    self.status_text = format!("大厅共 {} 个房间", rooms.len());
-                    self.lobby_rooms = rooms;
-                }
-                Err(e) => {
-                    self.status_is_error = true;
-                    self.status_text = e;
-                }
-            }
-        }
+                // 2. Primary Card: Signaling Server
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("联机房间")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(24, 24, 27)),
+                            );
+                            ui.label(
+                                egui::RichText::new("信令大厅 · 自动打洞")
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(113, 113, 122)),
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        let half_w = ((inner_w - gap) * 0.5).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_sized(
+                                        [half_w, ROW_H],
+                                        egui::Button::new(
+                                            egui::RichText::new("浏览大厅")
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(37, 99, 235)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_lobby(ctx);
+                                }
+                                if ui
+                                    .add_sized([half_w, ROW_H], egui::Button::new("创建房间"))
+                                    .clicked()
+                                {
+                                    if self.save_nickname().is_some() {
+                                        self.page = Page::OnlineRoom { is_host: true };
+                                        self.set_status("就绪", false);
+                                    }
+                                }
+                            },
+                        );
+
+                        ui.add_space(8.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let input_w = (inner_w - BTN_JOIN_W - gap).max(80.0);
+                                let resp = Self::fixed_input(
+                                    ui,
+                                    &mut self.join_room_id,
+                                    input_w,
+                                    "输入房间号直接加入",
+                                    false,
+                                );
+                                let enter_join = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                                if enter_join
+                                    || ui
+                                        .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
+                                        .clicked()
+                                {
+                                    if self.save_nickname().is_some() {
+                                        if self.join_room_id.trim().is_empty() {
+                                            self.set_status("请输入房间号", true);
+                                        } else {
+                                            self.page = Page::OnlineRoom { is_host: false };
+                                            self.set_status("就绪", false);
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    });
+
+                ui.add_space(12.0);
+
+                // 3. Secondary Card: Serverless Direct Link
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("无服务器直连")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(24, 24, 27)),
+                            );
+                            ui.label(
+                                egui::RichText::new("复制链接 · 点对点")
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(113, 113, 122)),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_sized([BTN_LEFT_W, ROW_H], egui::Button::new("生成链接"))
+                                    .clicked()
+                                {
+                                    self.start_direct_room(ctx, None);
+                                }
+
+                                let input_w = (inner_w - BTN_LEFT_W - BTN_JOIN_W - gap * 2.0).max(80.0);
+                                let resp = Self::fixed_input(
+                                    ui,
+                                    &mut self.direct_link_input,
+                                    input_w,
+                                    "onetable://...",
+                                    false,
+                                );
+                                let enter_direct = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                                if enter_direct
+                                    || ui
+                                        .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
+                                        .clicked()
+                                {
+                                    let raw = self.direct_link_input.trim().to_string();
+                                    if raw.is_empty() {
+                                        self.set_status("请粘贴直连链接", true);
+                                    } else {
+                                        self.start_direct_room(ctx, Some(raw));
+                                    }
+                                }
+                            },
+                        );
+                    });
+            });
     }
 
     fn render_lobby(&mut self, ctx: &egui::Context) {
@@ -1569,16 +1271,14 @@ impl OneTableApp {
 
         if go_back {
             self.page = Page::Home;
-            self.status_is_error = false;
-            self.status_text = "就绪".to_string();
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 320.0)));
+            self.set_status("就绪", false);
+            Self::resize_viewport(ctx, HOME_SIZE);
         } else if do_refresh {
             self.refresh_lobby(ctx);
         } else if go_create {
             self.page = Page::OnlineRoom { is_host: true };
-            self.status_is_error = false;
-            self.status_text = "就绪".to_string();
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 320.0)));
+            self.set_status("就绪", false);
+            Self::resize_viewport(ctx, HOME_SIZE);
         } else if let Some(rid) = join_direct {
             self.join_room_id = rid;
             self.room_password.clear();
@@ -1586,251 +1286,55 @@ impl OneTableApp {
         } else if let Some(rid) = join_with_pw {
             self.join_room_id = rid;
             self.page = Page::OnlineRoom { is_host: false };
-            self.status_is_error = false;
-            self.status_text = "就绪".to_string();
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 320.0)));
+            self.set_status("就绪", false);
+            Self::resize_viewport(ctx, HOME_SIZE);
         }
-    }
-
-    fn render_home(&mut self, ctx: &egui::Context) {
-        self.render_top_bar(ctx, "oneTable", false, true);
-
-        self.render_status_bar(ctx);
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
-            )
-            .show(ctx, |ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let card_pad = 10.0;
-                let inner_w = (ui.available_width() - card_pad * 2.0).max(160.0);
-
-                // 1. Identity strip
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(247, 247, 248))
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 8))
-                    .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                Self::fixed_label(ui, "昵称", LABEL_W);
-                                let input_w = (inner_w - LABEL_W - gap).max(80.0);
-                                Self::fixed_input(
-                                    ui,
-                                    &mut self.nickname,
-                                    input_w,
-                                    "输入显示昵称",
-                                    false,
-                                );
-                            },
-                        );
-                    });
-
-                ui.add_space(10.0);
-
-                // 2. Primary Mode Card: Signaling Server (Lobby / Create / Join by ID)
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(247, 247, 248))
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("联机房间")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(24, 24, 27)),
-                            );
-                            ui.label(
-                                egui::RichText::new("信令大厅 · 自动打洞")
-                                    .size(11.0)
-                                    .color(egui::Color32::from_rgb(113, 113, 122)),
-                            );
-                        });
-                        ui.add_space(8.0);
-
-                        let half_w = ((inner_w - gap) * 0.5).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_sized(
-                                        [half_w, ROW_H],
-                                        egui::Button::new(
-                                            egui::RichText::new("浏览大厅")
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .fill(egui::Color32::from_rgb(37, 99, 235)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.open_lobby(ctx);
-                                }
-                                if ui
-                                    .add_sized([half_w, ROW_H], egui::Button::new("创建房间"))
-                                    .clicked()
-                                {
-                                    if self.save_nickname().is_some() {
-                                        self.page = Page::OnlineRoom { is_host: true };
-                                        self.status_is_error = false;
-                                        self.status_text = "就绪".to_string();
-                                    }
-                                }
-                            },
-                        );
-
-                        ui.add_space(6.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let input_w = (inner_w - BTN_JOIN_W - gap).max(80.0);
-                                let resp = Self::fixed_input(
-                                    ui,
-                                    &mut self.join_room_id,
-                                    input_w,
-                                    "输入房间号直接加入",
-                                    false,
-                                );
-                                let enter_join = resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                                if enter_join
-                                    || ui
-                                        .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
-                                        .clicked()
-                                {
-                                    if self.save_nickname().is_some() {
-                                        if self.join_room_id.trim().is_empty() {
-                                            self.status_is_error = true;
-                                            self.status_text = "请输入房间号".to_string();
-                                        } else {
-                                            self.page = Page::OnlineRoom { is_host: false };
-                                            self.status_is_error = false;
-                                            self.status_text = "就绪".to_string();
-                                        }
-                                    }
-                                }
-                            },
-                        );
-                    });
-
-                ui.add_space(10.0);
-
-                // 3. Secondary Mode Card: Serverless Direct Link
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(247, 247, 248))
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("无服务器直连")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(24, 24, 27)),
-                            );
-                            ui.label(
-                                egui::RichText::new("复制链接 · 点对点")
-                                    .size(11.0)
-                                    .color(egui::Color32::from_rgb(113, 113, 122)),
-                            );
-                        });
-                        ui.add_space(8.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_sized([BTN_LEFT_W, ROW_H], egui::Button::new("生成链接"))
-                                    .clicked()
-                                {
-                                    self.start_direct_room(ctx, None);
-                                }
-
-                                let input_w = (inner_w - BTN_LEFT_W - BTN_JOIN_W - gap * 2.0).max(80.0);
-                                let resp = Self::fixed_input(
-                                    ui,
-                                    &mut self.direct_link_input,
-                                    input_w,
-                                    "onetable://...",
-                                    false,
-                                );
-                                let enter_direct = resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                                if enter_direct
-                                    || ui
-                                        .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
-                                        .clicked()
-                                {
-                                    let raw = self.direct_link_input.trim().to_string();
-                                    if raw.is_empty() {
-                                        self.status_is_error = true;
-                                        self.status_text = "请粘贴直连链接".to_string();
-                                    } else {
-                                        self.start_direct_room(ctx, Some(raw));
-                                    }
-                                }
-                            },
-                        );
-                    });
-            });
     }
 
     fn render_online_room(&mut self, ctx: &egui::Context, is_host: bool) {
         self.render_top_bar(
             ctx,
-            if is_host {
-                "服务器 · 创建房间"
-            } else {
-                "服务器 · 加入房间"
-            },
+            if is_host { "创建房间" } else { "加入房间" },
             true,
-            true,
+            false,
         );
-
         self.render_status_bar(ctx);
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(14, 16)),
+                    .inner_margin(egui::Margin::symmetric(16, 18)),
             )
             .show(ctx, |ui| {
                 let gap = ui.spacing().item_spacing.x;
                 let total_w = ui.available_width();
-                let input_w = (total_w - LABEL_W - gap).max(80.0);
+                let mut submit = false;
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, ROW_H),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        if is_host {
-                            Self::fixed_label(ui, "房间名", LABEL_W);
-                            Self::fixed_input(ui, &mut self.room_name, input_w, "例如：今晚开黑", false);
+                        Self::fixed_label(ui, if is_host { "名称" } else { "房号" }, LABEL_W);
+                        let input_w = (total_w - LABEL_W - gap).max(80.0);
+                        let resp = if is_host {
+                            Self::fixed_input(ui, &mut self.room_name, input_w, "留空自动命名", false)
                         } else {
-                            Self::fixed_label(ui, "房间号", LABEL_W);
-                            Self::fixed_input(ui, &mut self.join_room_id, input_w, "输入房间号", false);
+                            Self::fixed_input(ui, &mut self.join_room_id, input_w, "输入房间号", false)
+                        };
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
                         }
                     },
                 );
 
                 ui.add_space(10.0);
-
-                let mut submit = false;
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, ROW_H),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         Self::fixed_label(ui, "密码", LABEL_W);
+                        let input_w = (total_w - LABEL_W - gap).max(80.0);
                         let resp =
                             Self::fixed_input(ui, &mut self.room_password, input_w, "可选", true);
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1839,8 +1343,7 @@ impl OneTableApp {
                     },
                 );
 
-                ui.add_space(14.0);
-
+                ui.add_space(16.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, ROW_H),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -1851,12 +1354,12 @@ impl OneTableApp {
                         } else if is_host {
                             "创建并进入"
                         } else {
-                            "加入房间"
+                            "加入并进入"
                         };
                         if ui
                             .add_enabled(
                                 !self.connecting,
-                                egui::Button::new(label).min_size(egui::vec2(98.0, ROW_H)),
+                                egui::Button::new(label).min_size(egui::vec2(104.0, ROW_H)),
                             )
                             .clicked()
                         {
@@ -1869,13 +1372,128 @@ impl OneTableApp {
                     self.start_online_action(ctx, is_host);
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.label(
                     egui::RichText::new(format!("信令：{}", self.config.server_url))
                         .size(11.5)
                         .color(egui::Color32::GRAY),
                 );
             });
+    }
+
+    /// Unified, identically structured hover tooltip for EVERY member row (self and remote peers).
+    fn format_peer_tooltip(
+        peer: &BootstrapPeer,
+        is_me: bool,
+        is_peer_host: bool,
+        local_nat: NatKind,
+        has_local_v6: bool,
+        pstat: Option<&PeerLinkStatus>,
+        last_test: Option<&SpeedtestResult>,
+    ) -> String {
+        let role = match (is_me, is_peer_host) {
+            (true, true) => "我 · 房主",
+            (true, false) => "我",
+            (false, true) => "房主",
+            (false, false) => "成员",
+        };
+        let vip = peer.identity.virtual_ip.as_deref().unwrap_or("—");
+
+        let (mode_zh, endpoint, quality_str, rate_str) = if is_me {
+            (
+                "本机节点".to_string(),
+                "本机多候选监听".to_string(),
+                "—".to_string(),
+                "—".to_string(),
+            )
+        } else if let Some(s) = pstat {
+            let m = match &s.mode {
+                LinkMode::Direct { channel: ChannelKind::Lan } => "局域网直连（IPv4 私网）",
+                LinkMode::Direct { channel: ChannelKind::Ipv6 } => "IPv6 端到端直连",
+                LinkMode::Direct { channel: ChannelKind::P2p } => "IPv4 P2P 打洞直连",
+                LinkMode::Relay { .. } => "好友中继转发",
+                LinkMode::Probing => "并行探测中…",
+            };
+            let ep = s.endpoint.as_deref().unwrap_or("—").to_string();
+            let q = match s.rtt_ms {
+                Some(ms) => format!(
+                    "{ms} ms · 抖动 {} ms · 丢包 {:.0}%",
+                    s.jitter_ms, s.loss_pct
+                ),
+                None => "—".to_string(),
+            };
+            let mut r = format!(
+                "↑ {}  ↓ {}（累计 ↑ {}  ↓ {}）",
+                kernel::format_rate(s.stats.tx_bps),
+                kernel::format_rate(s.stats.rx_bps),
+                kernel::format_bytes(s.stats.tx_total),
+                kernel::format_bytes(s.stats.rx_total),
+            );
+            if s.stats.relay_forwarded_total > 0 {
+                r.push_str(&format!(
+                    " · 转发 {}",
+                    kernel::format_bytes(s.stats.relay_forwarded_total)
+                ));
+            }
+            (m.to_string(), ep, q, r)
+        } else {
+            (
+                "并行探测中…".to_string(),
+                "—".to_string(),
+                "—".to_string(),
+                "—".to_string(),
+            )
+        };
+
+        let (nat_zh, v6_zh) = if is_me {
+            (
+                local_nat.label_zh().to_string(),
+                if has_local_v6 { "已启用" } else { "未检测到" },
+            )
+        } else {
+            let n = match peer.network.nat_type.as_str() {
+                "full_cone" | "cone" => "锥形 NAT",
+                "symmetric" => "对称型 NAT",
+                _ => "未知",
+            };
+            (
+                n.to_string(),
+                if peer.network.has_ipv6 { "已启用" } else { "未检测到" },
+            )
+        };
+
+        let mut lines = vec![
+            format!("成员：{}（{role}）", peer.identity.display_name),
+            format!("连接方式：{mode_zh}"),
+            format!("对端地址：{endpoint}"),
+            format!("NAT 类型：{nat_zh}"),
+            format!("公网 IPv6：{v6_zh}"),
+            format!("虚拟 IP：{vip}"),
+            format!("延迟质量：{quality_str}"),
+            format!("流量统计：{rate_str}"),
+            "选路权重：局域网(-30) > IPv6(-10) > P2P(0) > 中继".to_string(),
+        ];
+
+        if let Some(st) = last_test {
+            lines.push(format!(
+                "最近测速：{}/{} 包 · {:.1}/{:.1}/{:.1} ms · 抖动 {:.1} ms · 丢包 {:.0}% · {:.2} Mbps",
+                st.received, st.sent, st.min_ms, st.avg_ms, st.max_ms, st.jitter_ms, st.loss_pct, st.est_mbps
+            ));
+        }
+
+        if !peer.candidates.is_empty() {
+            lines.push(format!("候选地址（{}）：", peer.candidates.len()));
+            for c in &peer.candidates {
+                let k = match c.kind.as_str() {
+                    "lan" => "局域网",
+                    "ipv6" => "IPv6",
+                    "srflx" => "公网",
+                    other => other,
+                };
+                lines.push(format!("  [{k}] {}", c.addr));
+            }
+        }
+        lines.join("\n")
     }
 
     fn render_in_room(&mut self, ctx: &egui::Context) {
@@ -1885,11 +1503,7 @@ impl OneTableApp {
         };
 
         let local_nat = room.local_nat;
-        let has_local_v6 = room
-            .self_peer
-            .candidates
-            .iter()
-            .any(|c| c.kind == "ipv6");
+        let has_local_v6 = room.self_peer.candidates.iter().any(|c| c.kind == "ipv6");
         let is_direct = room.is_direct;
         let my_direct_link = room.my_direct_link.clone();
         let room_title = room.summary.name.clone();
@@ -1905,45 +1519,27 @@ impl OneTableApp {
         let is_host = host_id == my_id;
         let relay_id = room.summary.relay_peer_id.clone();
         let relay_manual = room.relay_manual;
+        let first_peer_id = room.peers.first().map(|p| p.identity.peer_id.clone());
 
         let mut all_members: Vec<(BootstrapPeer, bool)> = vec![(room.self_peer.clone(), true)];
         for p in &room.peers {
             all_members.push((p.clone(), false));
         }
-        let status_snapshot: HashMap<String, PeerLinkStatus> = room
-            .peer_status
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    PeerLinkStatus {
-                        mode: v.mode.clone(),
-                        rtt_ms: v.rtt_ms,
-                        endpoint: v.endpoint.clone(),
-                        stats: v.stats.clone(),
-                    },
-                )
-            })
-            .collect();
+        let status_snapshot = room.peer_status.clone();
+        let speedtest_snapshot = room.last_speedtest.clone();
 
         let mut leave_clicked = false;
         let mut copy_clicked = false;
         let mut copy_direct_clicked = false;
         let mut add_direct_clicked = false;
         let mut set_relay_cmd: Option<Option<String>> = None;
-        let mut share_to_peer: Option<String> = None;
-        let mut watch_peer: Option<String> = None;
-        let mut send_file_to: Option<String> = None;
-
-        // Expire stale peer-sharing indicators after 4s without packets
-        let now = std::time::Instant::now();
-        self.peer_sharing
-            .retain(|_, ts| now.duration_since(*ts) < std::time::Duration::from_secs(4));
-        let sharing_ids: Vec<String> = self.peer_sharing.keys().cloned().collect();
+        let mut test_peer_id: Option<String> = None;
+        let mut export_logs_clicked = false;
 
         // Top bar
         egui::TopBottomPanel::top("room_top_bar")
-            .exact_height(36.0).show_separator_line(false)
+            .exact_height(36.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(245, 245, 245))
@@ -1951,7 +1547,8 @@ impl OneTableApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter()
                         .circle_filled(rect.center(), 4.0, egui::Color32::from_rgb(22, 163, 74));
                     ui.label(egui::RichText::new(&room_title).strong().size(13.5));
@@ -1963,10 +1560,11 @@ impl OneTableApp {
                 });
             });
 
-        // Room ID + Virtual IP strip (or Direct link copy/paste strip)
+        // Room ID strip or Direct link strip
         if !is_direct {
             egui::TopBottomPanel::top("room_info_bar")
-                .exact_height(30.0).show_separator_line(false)
+                .exact_height(30.0)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(250, 250, 250))
@@ -1994,7 +1592,8 @@ impl OneTableApp {
                 });
         } else {
             egui::TopBottomPanel::top("direct_info_bar")
-                .exact_height(68.0).show_separator_line(false)
+                .exact_height(68.0)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(250, 250, 250))
@@ -2011,7 +1610,8 @@ impl OneTableApp {
                             if ui
                                 .add_enabled(
                                     !my_direct_link.is_empty(),
-                                    egui::Button::new("复制我的链接").min_size(egui::vec2(96.0, 24.0)),
+                                    egui::Button::new("复制我的链接")
+                                        .min_size(egui::vec2(96.0, 24.0)),
                                 )
                                 .clicked()
                             {
@@ -2030,7 +1630,6 @@ impl OneTableApp {
                     );
 
                     ui.add_space(4.0);
-
                     ui.allocate_ui_with_layout(
                         egui::vec2(total_w, 24.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -2052,13 +1651,11 @@ impl OneTableApp {
                 });
         }
 
-
-        // Feature strip: entering a room ONLY keeps P2P heartbeat alive; features toggle on demand.
-        let mut toggle_share_click = false;
-        let is_sharing = self.share_sender.is_some();
-        let has_peer = room.peers.len() > 0;
-        egui::TopBottomPanel::bottom("room_features_bar")
-            .exact_height(34.0).show_separator_line(false)
+        // Bottom tools bar: Speedtest + Log Export ONLY (clean connection foundation)
+        let testing = self.speedtesting_peer.is_some();
+        egui::TopBottomPanel::bottom("room_tools_bar")
+            .exact_height(34.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(250, 250, 250))
@@ -2066,40 +1663,30 @@ impl OneTableApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let _ = ui.add_enabled(false, egui::Button::new("虚拟局域网 · 关").small());
-                    let _ = ui.add_enabled(false, egui::Button::new("语音 · 关").small());
-                    let share_btn = if is_sharing {
-                        egui::Button::new(
-                            egui::RichText::new("停止共享")
-                                .color(egui::Color32::from_rgb(220, 38, 38)),
+                    let test_label = if testing { "测速中…" } else { "测速" };
+                    if ui
+                        .add_enabled(
+                            first_peer_id.is_some() && !testing,
+                            egui::Button::new(test_label).small(),
                         )
-                        .small()
-                    } else {
-                        egui::Button::new("共享屏幕").small()
-                    };
-                    if ui.add_enabled(has_peer || is_sharing, share_btn).clicked() {
-                        toggle_share_click = true;
+                        .on_hover_text("发送 30 个探测包，测试延迟/抖动/丢包/吞吐")
+                        .clicked()
+                    {
+                        test_peer_id = first_peer_id.clone();
                     }
-                    ui.checkbox(&mut self.allow_remote_control, "允许控制");
+                    if ui
+                        .add(egui::Button::new("提取日志").small())
+                        .on_hover_text("复制当前会话错误与网络诊断日志到剪贴板（关闭时自动清空）")
+                        .clicked()
+                    {
+                        export_logs_clicked = true;
+                    }
                 });
             });
 
-        if toggle_share_click {
-            if is_sharing {
-                self.stop_sharing();
-                self.status_is_error = false;
-                self.status_text = "已停止共享屏幕".to_string();
-            } else if let Some(target_id) = self
-                .active_room
-                .as_ref()
-                .and_then(|r| r.peers.first().map(|p| p.identity.peer_id.clone()))
-            {
-                self.start_sharing_to(target_id);
-            }
-        }
         self.render_status_bar(ctx);
 
-        // Dense Radmin-style member list
+        // Dense borderless member list
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -2115,86 +1702,29 @@ impl OneTableApp {
                         let pid = &peer.identity.peer_id;
                         let is_peer_host = pid == &host_id;
                         let is_relay = relay_id.as_deref() == Some(pid.as_str());
-                        let vip = peer
-                            .identity
-                            .virtual_ip
-                            .as_deref()
-                            .unwrap_or("—");
+                        let vip = peer.identity.virtual_ip.as_deref().unwrap_or("—");
                         let pstat = status_snapshot.get(pid);
-                        let is_alive = *is_me || pstat.map(|s| s.mode != LinkMode::Probing).unwrap_or(false);
-                        let (rtt_label, rtt_color, row_tip) = if *is_me {
+                        let last_test = speedtest_snapshot.get(pid);
+                        let is_alive =
+                            *is_me || pstat.map(|s| s.mode != LinkMode::Probing).unwrap_or(false);
+
+                        let (rtt_label, rtt_color) = if *is_me {
                             let label = if has_local_v6 {
                                 format!("{} · IPv6", local_nat.label_zh())
                             } else {
                                 local_nat.label_zh().to_string()
                             };
-                            let mut lines = vec![
-                                format!("虚拟 IP：{vip}"),
-                                format!("NAT 类型：{}", local_nat.label_zh()),
-                                format!(
-                                    "公网 IPv6：{}",
-                                    if has_local_v6 { "已启用" } else { "未检测到" }
-                                ),
-                            ];
-                            if !peer.candidates.is_empty() {
-                                lines.push("本机候选地址：".to_string());
-                                for c in &peer.candidates {
-                                    let kind_zh = match c.kind.as_str() {
-                                        "lan" => "局域网",
-                                        "ipv6" => "IPv6",
-                                        "srflx" => "公网",
-                                        other => other,
-                                    };
-                                    lines.push(format!("  [{kind_zh}] {}", c.addr));
+                            let color = match (local_nat, has_local_v6) {
+                                (_, true) | (NatKind::Cone, false) => {
+                                    egui::Color32::from_rgb(15, 118, 110)
                                 }
-                            }
-                            lines.push("优先级：局域网 → IPv6 → IPv4 P2P → 好友中继".to_string());
-                            (
-                                label,
-                                match (local_nat, has_local_v6) {
-                                    (_, true) | (NatKind::Cone, false) => {
-                                        egui::Color32::from_rgb(15, 118, 110)
-                                    }
-                                    (NatKind::Symmetric, false) => {
-                                        egui::Color32::from_rgb(217, 119, 6)
-                                    }
-                                    (NatKind::Unknown, false) => egui::Color32::GRAY,
-                                },
-                                lines.join("\n"),
-                            )
+                                (NatKind::Symmetric, false) => {
+                                    egui::Color32::from_rgb(217, 119, 6)
+                                }
+                                (NatKind::Unknown, false) => egui::Color32::GRAY,
+                            };
+                            (label, color)
                         } else if let Some(s) = pstat {
-                            let mode_zh = match &s.mode {
-                                LinkMode::Direct { channel: ChannelKind::Lan } => "局域网直连（IPv4 私网）",
-                                LinkMode::Direct { channel: ChannelKind::Ipv6 } => "IPv6 端到端直连",
-                                LinkMode::Direct { channel: ChannelKind::P2p } => "IPv4 P2P 打洞直连",
-                                LinkMode::Relay { .. } => "好友中继转发",
-                                LinkMode::Probing => "正在并行探测通道…",
-                            };
-                            let peer_nat_zh = match peer.network.nat_type.as_str() {
-                                "full_cone" | "cone" => "锥形 NAT",
-                                "symmetric" => "对称型 NAT",
-                                _ => "未知",
-                            };
-                            let rtt_str = s
-                                .rtt_ms
-                                .map(|m| format!("{m} ms"))
-                                .unwrap_or_else(|| "—".to_string());
-                            let mut tip = format!(
-                                "连接方式：{mode_zh}\n对端地址：{}\n当前延迟：{rtt_str}\n虚拟 IP：{vip}\n对方网络：{peer_nat_zh} · IPv6 {}\n候选数量：{} 个\n实时速率：↑ {}  ↓ {}\n累计流量：↑ {}  ↓ {}",
-                                s.endpoint.as_deref().unwrap_or("—"),
-                                if peer.network.has_ipv6 { "有" } else { "无" },
-                                peer.candidates.len(),
-                                kernel::format_rate(s.stats.tx_bps),
-                                kernel::format_rate(s.stats.rx_bps),
-                                kernel::format_bytes(s.stats.tx_total),
-                                kernel::format_bytes(s.stats.rx_total),
-                            );
-                            if s.stats.relay_forwarded_total > 0 {
-                                tip.push_str(&format!(
-                                    "\n中继转发：{}",
-                                    kernel::format_bytes(s.stats.relay_forwarded_total)
-                                ));
-                            }
                             match (&s.mode, s.rtt_ms) {
                                 (LinkMode::Direct { channel }, Some(ms)) => {
                                     let color = if ms < 30 {
@@ -2204,36 +1734,37 @@ impl OneTableApp {
                                     } else {
                                         egui::Color32::from_rgb(220, 38, 38)
                                     };
-                                    let ch = match channel {
-                                        ChannelKind::Lan => "局域网",
-                                        ChannelKind::Ipv6 => "IPv6",
-                                        ChannelKind::P2p => "P2P",
-                                    };
-                                    (format!("{ch} {ms} ms"), color, tip)
+                                    (format!("{} {ms} ms", channel.label_zh()), color)
                                 }
                                 (LinkMode::Relay { .. }, Some(ms)) => (
                                     format!("中继 {ms} ms"),
                                     egui::Color32::from_rgb(15, 118, 110),
-                                    tip,
                                 ),
                                 (LinkMode::Relay { .. }, None) => (
                                     "中继已连".to_string(),
                                     egui::Color32::from_rgb(15, 118, 110),
-                                    tip,
                                 ),
                                 _ => (
                                     "探测中…".to_string(),
                                     egui::Color32::from_rgb(217, 119, 6),
-                                    tip,
                                 ),
                             }
                         } else {
-                            let tip = format!(
-                                "连接方式：正在并行探测通道…\n虚拟 IP：{vip}\n候选数量：{} 个",
-                                peer.candidates.len()
-                            );
-                            ("探测中…".to_string(), egui::Color32::from_rgb(217, 119, 6), tip)
+                            (
+                                "探测中…".to_string(),
+                                egui::Color32::from_rgb(217, 119, 6),
+                            )
                         };
+
+                        let row_tip = Self::format_peer_tooltip(
+                            peer,
+                            *is_me,
+                            is_peer_host,
+                            local_nat,
+                            has_local_v6,
+                            pstat,
+                            last_test,
+                        );
                         let dot_color = if is_alive {
                             egui::Color32::from_rgb(22, 163, 74)
                         } else {
@@ -2289,50 +1820,12 @@ impl OneTableApp {
                                                 .color(egui::Color32::from_rgb(15, 118, 110)),
                                             );
                                         }
-                                        let peer_is_sharing =
-                                            !*is_me && sharing_ids.iter().any(|id| id == pid);
-                                        if peer_is_sharing {
-                                            let badge_resp = ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("   观看")
-                                                            .size(11.0)
-                                                            .color(egui::Color32::WHITE),
-                                                    )
-                                                    .fill(egui::Color32::from_rgb(22, 163, 74))
-                                                    .corner_radius(egui::CornerRadius::same(3))
-                                                    .min_size(egui::vec2(54.0, 18.0)),
-                                                )
-                                                .on_hover_text("对方正在共享桌面，点击进入观看");
-                                            let br = badge_resp.rect;
-                                            let icon_rect = egui::Rect::from_center_size(
-                                                egui::pos2(br.left() + 11.0, br.center().y - 1.0),
-                                                egui::vec2(9.0, 6.5),
-                                            );
-                                            let stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-                                            ui.painter().rect_stroke(
-                                                icon_rect,
-                                                1.0,
-                                                stroke,
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            ui.painter().line_segment(
-                                                [
-                                                    egui::pos2(icon_rect.center().x - 2.5, icon_rect.bottom() + 2.0),
-                                                    egui::pos2(icon_rect.center().x + 2.5, icon_rect.bottom() + 2.0),
-                                                ],
-                                                stroke,
-                                            );
-                                            if badge_resp.clicked() {
-                                                watch_peer = Some(pid.clone());
-                                            }
-                                        }
 
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.add_sized(
-                                                    [108.0, 20.0],
+                                                    [110.0, 20.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(&rtt_label)
                                                             .size(11.5)
@@ -2346,7 +1839,9 @@ impl OneTableApp {
                                                         egui::RichText::new(vip)
                                                             .size(11.5)
                                                             .monospace()
-                                                            .color(egui::Color32::from_rgb(82, 82, 91)),
+                                                            .color(egui::Color32::from_rgb(
+                                                                82, 82, 91,
+                                                            )),
                                                     ),
                                                 );
                                             },
@@ -2357,20 +1852,14 @@ impl OneTableApp {
                             .response
                             .interact(egui::Sense::click())
                             .on_hover_text(row_tip);
+
                         if !*is_me {
                             row_resp.context_menu(|ui| {
-                                if sharing_ids.iter().any(|id| id == pid)
-                                    && ui.button("观看对方桌面").clicked()
+                                if ui
+                                    .add_enabled(!testing, egui::Button::new("测试连接质量"))
+                                    .clicked()
                                 {
-                                    watch_peer = Some(pid.clone());
-                                    ui.close_menu();
-                                }
-                                if ui.button("共享屏幕给他").clicked() {
-                                    share_to_peer = Some(pid.clone());
-                                    ui.close_menu();
-                                }
-                                if ui.button("发送文件…").clicked() {
-                                    send_file_to = Some(pid.clone());
+                                    test_peer_id = Some(pid.clone());
                                     ui.close_menu();
                                 }
                                 if !is_direct && is_host {
@@ -2389,206 +1878,24 @@ impl OneTableApp {
                         ui.add_space(4.0);
                     }
                 });
-
-                if !self.file_transfers.pending_offers.is_empty() {
-                    ui.add_space(10.0);
-                    Self::render_section_header(ui, "待接收文件");
-                    ui.add_space(4.0);
-                    let mut accept_offer: Option<file_transfer::PendingOffer> = None;
-                    let mut reject_offer: Option<(u64, String)> = None;
-                    for offer in &self.file_transfers.pending_offers {
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(239, 246, 255))
-                            .corner_radius(egui::CornerRadius::same(3))
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} 发来 {} ({})",
-                                            offer.peer_name,
-                                            offer.file_name,
-                                            file_transfer::format_size(offer.total)
-                                        ))
-                                        .size(11.5)
-                                        .strong(),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("拒绝").clicked() {
-                                                reject_offer =
-                                                    Some((offer.id, offer.from_peer_id.clone()));
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("选择位置并接收")
-                                                            .color(egui::Color32::WHITE)
-                                                            .size(11.0),
-                                                    )
-                                                    .fill(egui::Color32::from_rgb(22, 163, 74))
-                                                    .corner_radius(egui::CornerRadius::same(3)),
-                                                )
-                                                .clicked()
-                                            {
-                                                accept_offer = Some(offer.clone());
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                        ui.add_space(4.0);
-                    }
-                    if let Some(offer) = accept_offer {
-                        if let Some(save_path) = file_transfer::pick_save_dialog(&offer.file_name) {
-                            self.file_transfers
-                                .pending_offers
-                                .retain(|o| o.id != offer.id);
-                            self.file_transfers.start_receive(
-                                offer.id,
-                                offer.peer_name.clone(),
-                                offer.peer_ip,
-                                offer.port,
-                                offer.file_name.clone(),
-                                offer.total,
-                                save_path,
-                                ctx.clone(),
-                            );
-                            self.status_is_error = false;
-                            self.status_text = format!(
-                                "正在接收 {} ({})",
-                                offer.file_name,
-                                file_transfer::format_size(offer.total)
-                            );
-                        }
-                    }
-                    if let Some((oid, from_pid)) = reject_offer {
-                        self.file_transfers.pending_offers.retain(|o| o.id != oid);
-                        if let Some(p2p) = &self.p2p {
-                            remote_ui::send_control(
-                                &p2p.cmd_tx,
-                                &from_pid,
-                                &ControlMsg::FileReject { id: oid },
-                            );
-                        }
-                        self.status_is_error = false;
-                        self.status_text = "已拒绝接收文件".to_string();
-                    }
-                }
-
-                if !self.file_transfers.items.is_empty() {
-                    ui.add_space(10.0);
-                    Self::render_section_header(ui, "文件传输（TCP 直连）");
-                    ui.add_space(4.0);
-                    for item in &self.file_transfers.items {
-                        let arrow = match item.direction {
-                            TransferDirection::Send => "↑",
-                            TransferDirection::Receive => "↓",
-                        };
-                        let pct = if item.total > 0 {
-                            (item.transferred as f32 / item.total as f32).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(247, 247, 248))
-                            .corner_radius(egui::CornerRadius::same(3))
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("{arrow} {}", item.file_name))
-                                            .size(11.5)
-                                            .strong(),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| match &item.state {
-                                            TransferState::Done(p) => {
-                                                if ui.small_button("打开位置").clicked() {
-                                                    #[cfg(windows)]
-                                                    {
-                                                        use std::os::windows::process::CommandExt;
-                                                        let arg = format!("/select,\"{}\"", p.to_string_lossy());
-                                                        let _ = std::process::Command::new("explorer.exe")
-                                                            .raw_arg(arg)
-                                                            .spawn();
-                                                    }
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "完成 · {} · {:.1}s",
-                                                        file_transfer::format_speed(item.speed_bps),
-                                                        item.elapsed_secs
-                                                    ))
-                                                    .size(11.0)
-                                                    .monospace()
-                                                    .color(egui::Color32::from_rgb(22, 163, 74)),
-                                                );
-                                            }
-                                            TransferState::Failed(msg) => {
-                                                ui.label(
-                                                    egui::RichText::new(msg)
-                                                        .size(11.0)
-                                                        .color(egui::Color32::from_rgb(220, 38, 38)),
-                                                );
-                                            }
-                                            TransferState::WaitingPeer => {
-                                                ui.label(
-                                                    egui::RichText::new("等待连接…")
-                                                        .size(11.0)
-                                                        .color(egui::Color32::from_rgb(217, 119, 6)),
-                                                );
-                                            }
-                                            TransferState::Active => {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} / {} · {}",
-                                                        file_transfer::format_size(item.transferred),
-                                                        file_transfer::format_size(item.total),
-                                                        file_transfer::format_speed(item.speed_bps),
-                                                    ))
-                                                    .size(11.0)
-                                                    .monospace()
-                                                    .color(egui::Color32::from_rgb(37, 99, 235)),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.add(
-                                    egui::ProgressBar::new(pct)
-                                        .desired_height(4.0)
-                                        .corner_radius(egui::CornerRadius::same(2)),
-                                );
-                            });
-                        ui.add_space(4.0);
-                    }
-                }
             });
 
         if copy_clicked {
             ctx.copy_text(room_id.clone());
-            self.status_is_error = false;
-            self.status_text = format!("已复制房间号：{room_id}");
+            self.set_status(format!("已复制房间号：{room_id}"), false);
         }
         if copy_direct_clicked {
             ctx.copy_text(my_direct_link);
-            self.status_is_error = false;
-            self.status_text = "已复制我的直连链接".to_string();
+            self.set_status("已复制我的直连链接", false);
         }
         if add_direct_clicked {
             self.add_direct_peer_from_input();
         }
-        if let Some(target) = share_to_peer {
-            self.start_sharing_to(target);
+        if let Some(target) = test_peer_id {
+            self.run_speedtest_for(target);
         }
-        if let Some(target) = watch_peer {
-            self.open_remote_viewer(ctx, target);
-        }
-        if let Some(target) = send_file_to {
-            self.start_send_file_to(ctx, target);
+        if export_logs_clicked {
+            self.extract_logs(ctx);
         }
         if let Some(target) = set_relay_cmd {
             if let Some(handle) = &self.signal {
@@ -2602,8 +1909,11 @@ impl OneTableApp {
 
     fn render_settings(&mut self, ctx: &egui::Context) {
         self.render_top_bar(ctx, "设置", true, false);
-
         self.render_status_bar(ctx);
+
+        let mut export_logs_clicked = false;
+        let mut check_clicked = false;
+        let mut install_clicked = false;
 
         egui::CentralPanel::default()
             .frame(
@@ -2633,7 +1943,7 @@ impl OneTableApp {
                     },
                 );
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, ROW_H),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -2642,14 +1952,12 @@ impl OneTableApp {
                         if ui.add_sized([72.0, ROW_H], egui::Button::new("保存")).clicked() {
                             let trimmed = self.server_url.trim().to_string();
                             if trimmed.is_empty() {
-                                self.status_is_error = true;
-                                self.status_text = "服务器地址不能为空".to_string();
+                                self.set_status("服务器地址不能为空", true);
                             } else {
                                 self.server_url = trimmed.clone();
                                 self.config.server_url = trimmed;
                                 self.config.save();
-                                self.status_is_error = false;
-                                self.status_text = "已保存设置".to_string();
+                                self.set_status("已保存设置", false);
                                 self.page = Page::Home;
                             }
                         }
@@ -2663,10 +1971,8 @@ impl OneTableApp {
                 );
 
                 ui.add_space(18.0);
-                Self::render_section_header(ui, "版本");
+                Self::render_section_header(ui, "版本与日志");
                 ui.add_space(8.0);
-                let mut check_clicked = false;
-                let mut install_clicked = false;
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, ROW_H),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -2706,23 +2012,33 @@ impl OneTableApp {
                         {
                             check_clicked = true;
                         }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized([76.0, ROW_H], egui::Button::new("提取日志"))
+                            .on_hover_text("软件每次启动和关闭都会自动清空旧日志")
+                            .clicked()
+                        {
+                            export_logs_clicked = true;
+                        }
                     },
                 );
-                if check_clicked {
-                    self.trigger_check_update(ctx);
-                } else if install_clicked {
-                    self.trigger_install_update(ctx);
-                }
             });
+
+        if check_clicked {
+            self.trigger_check_update(ctx);
+        } else if install_clicked {
+            self.trigger_install_update(ctx);
+        } else if export_logs_clicked {
+            self.extract_logs(ctx);
+        }
     }
 }
 
 impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_signal(ctx);
+        self.poll_signal_and_kernel(ctx);
         self.poll_updater(ctx);
         self.poll_lobby();
-        self.file_transfers.poll();
         match self.page {
             Page::Home => self.render_home(ctx),
             Page::Settings => self.render_settings(ctx),
@@ -2730,7 +2046,11 @@ impl eframe::App for OneTableApp {
             Page::OnlineRoom { is_host } => self.render_online_room(ctx, is_host),
             Page::InRoom => self.render_in_room(ctx),
         }
-        self.render_remote_viewer(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Ensure all session logs are wiped immediately when the window closes.
+        logger::clear_all();
     }
 }
 
@@ -2745,14 +2065,12 @@ fn apply_compact_style(ctx: &egui::Context) {
     style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(3);
     style.spacing.item_spacing = egui::vec2(6.0, 6.0);
     style.spacing.button_padding = egui::vec2(8.0, 0.0);
-    style.text_styles.insert(
-        egui::TextStyle::Body,
-        egui::FontId::proportional(13.0),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Button,
-        egui::FontId::proportional(12.5),
-    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
     ctx.set_style(style);
 }
 
@@ -2766,10 +2084,9 @@ fn install_chinese_font(ctx: &egui::Context) {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "cjk".to_string(),
-                egui::FontData::from_owned(bytes).into(),
-            );
+            fonts
+                .font_data
+                .insert("cjk".to_string(), egui::FontData::from_owned(bytes).into());
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
