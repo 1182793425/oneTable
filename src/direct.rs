@@ -87,3 +87,44 @@ pub fn decode_link(raw: &str) -> Result<DirectInvite, String> {
     serde_json::from_slice::<DirectInvite>(&bytes)
         .map_err(|e| format!("无法解析直连链接：{e}"))
 }
+
+/// Builds a shareable online-room link embedding the optional password:
+/// `onetable://room/<room_id>` or `onetable://room/<room_id>?pw=<encoded_pw>`.
+pub fn encode_room_link(room_id: &str, password: Option<&str>) -> String {
+    let mut u = match url::Url::parse(&format!("onetable://room/{}", room_id.trim())) {
+        Ok(u) => u,
+        Err(_) => return format!("onetable://room/{}", room_id.trim()),
+    };
+    if let Some(pw) = password {
+        let p = pw.trim();
+        if !p.is_empty() {
+            u.query_pairs_mut().append_pair("pw", p);
+        }
+    }
+    u.to_string()
+}
+
+/// Parses either `onetable://room/<id>?pw=<pw>` or a plain `<id>` into `(room_id, password)`.
+pub fn parse_room_link_or_id(raw: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入房间链接或房间号".to_string());
+    }
+    if trimmed.starts_with("onetable://room/") {
+        let u = url::Url::parse(trimmed).map_err(|_| "房间链接格式无效".to_string())?;
+        let rid = u.path().trim_matches('/').to_string();
+        if rid.is_empty() {
+            return Err("房间链接缺少房间号".to_string());
+        }
+        let pw = u
+            .query_pairs()
+            .find(|(k, _)| k == "pw")
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty());
+        return Ok((rid, pw));
+    }
+    if trimmed.starts_with("onetable://") {
+        return Err("这是直连链接，请粘贴到下方「无服务器直连」输入框".to_string());
+    }
+    Ok((trimmed.to_string(), None))
+}

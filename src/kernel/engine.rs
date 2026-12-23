@@ -34,6 +34,7 @@ use crate::{
 };
 
 const UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
+const CHAT_MAGIC: &[u8; 4] = b"OTCH";
 const SPEEDTEST_MAGIC: &[u8; 4] = b"OTST";
 const SPEEDTEST_PROBES: u32 = 20;
 const SPEEDTEST_PAYLOAD_LEN: usize = 1360;
@@ -82,6 +83,7 @@ pub enum KernelCmd {
     RemovePeer(String),
     RefreshCandidates,
     RunSpeedtest(String),
+    BroadcastChat(String),
     Stop,
 }
 
@@ -145,6 +147,10 @@ pub enum KernelEvent {
     },
     NeedReconnectRefresh,
     SpeedtestDone(SpeedtestResult),
+    ChatReceived {
+        from_peer_id: String,
+        text: String,
+    },
 }
 
 pub struct KernelHandle {
@@ -548,6 +554,26 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                             KernelCmd::RunSpeedtest(pid) => {
                                 logger::info("speedtest", format!("开始测速：{pid}（{SPEEDTEST_PROBES} 包）"));
                                 active_test = Some(ActiveSpeedtest::new(pid));
+                            }
+                            KernelCmd::BroadcastChat(text) => {
+                                let mut payload = Vec::with_capacity(4 + text.len());
+                                payload.extend_from_slice(CHAT_MAGIC);
+                                payload.extend_from_slice(text.as_bytes());
+                                let now = Instant::now();
+                                let peer_ids: Vec<String> = peers.keys().cloned().collect();
+                                for pid in peer_ids {
+                                    send_speedtest_pkt(
+                                        &sock_v4,
+                                        sock_v6.as_ref(),
+                                        &mut peers,
+                                        &self_peer_id,
+                                        &pid,
+                                        0,
+                                        payload.clone(),
+                                        now,
+                                    )
+                                    .await;
+                                }
                             }
                             KernelCmd::Stop => {
                                 logger::info("kernel", "内核已停止");
@@ -1138,6 +1164,15 @@ async fn handle_incoming_frame(
             }
         }
         FrameKind::Data => {
+            if frame.payload.len() > 4 && &frame.payload[0..4] == CHAT_MAGIC {
+                if let Ok(text) = String::from_utf8(frame.payload[4..].to_vec()) {
+                    emit(KernelEvent::ChatReceived {
+                        from_peer_id: frame.src,
+                        text,
+                    });
+                }
+                return;
+            }
             if frame.payload.len() >= 9 && &frame.payload[0..4] == SPEEDTEST_MAGIC {
                 let t_seq = u32::from_be_bytes(frame.payload[4..8].try_into().unwrap_or([0; 4]));
                 let op = frame.payload[8];

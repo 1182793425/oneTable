@@ -22,7 +22,7 @@ const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [400.0, 390.0];
-const ROOM_SIZE: [f32; 2] = [520.0, 480.0];
+const ROOM_SIZE: [f32; 2] = [520.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
 const COL_NAT_W: f32 = 104.0;
 const COL_LINK_W: f32 = 88.0;
@@ -47,9 +47,18 @@ struct PeerLinkStatus {
     stats: TransferSnapshot,
 }
 
+#[derive(Clone)]
+struct ChatMessage {
+    time: String,
+    sender: String,
+    text: String,
+    is_me: bool,
+}
+
 struct ActiveRoom {
     is_direct: bool,
     summary: RoomSummary,
+    room_password: Option<String>,
     self_peer: BootstrapPeer,
     peers: Vec<BootstrapPeer>,
     relay_manual: bool,
@@ -57,6 +66,7 @@ struct ActiveRoom {
     local_nat: NatKind,
     peer_status: HashMap<String, PeerLinkStatus>,
     last_speedtest: HashMap<String, SpeedtestResult>,
+    chat_messages: Vec<ChatMessage>,
 }
 
 pub struct OneTableApp {
@@ -73,6 +83,8 @@ pub struct OneTableApp {
 
     // Direct mode (no server)
     direct_link_input: String,
+    // In-room text chat input
+    chat_input: String,
 
     // Live signaling & smart transport kernel state
     signal: Option<SignalHandle>,
@@ -111,6 +123,7 @@ impl OneTableApp {
             room_password: String::new(),
             join_room_id: String::new(),
             direct_link_input: String::new(),
+            chat_input: String::new(),
             signal: None,
             p2p: None,
             active_room: None,
@@ -342,6 +355,7 @@ impl OneTableApp {
         self.active_room = Some(ActiveRoom {
             is_direct: true,
             summary,
+            room_password: None,
             self_peer,
             peers,
             relay_manual: false,
@@ -349,6 +363,7 @@ impl OneTableApp {
             local_nat: NatKind::Unknown,
             peer_status: HashMap::new(),
             last_speedtest: HashMap::new(),
+            chat_messages: Vec::new(),
         });
         self.direct_link_input.clear();
         self.page = Page::InRoom;
@@ -473,9 +488,18 @@ impl OneTableApp {
                     }
                     self.p2p = Some(p2p_handle);
 
+        let saved_pw = {
+            let trimmed = self.room_password.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
                     self.active_room = Some(ActiveRoom {
                         is_direct: false,
                         summary: room,
+                        room_password: saved_pw,
                         self_peer,
                         peers,
                         relay_manual: false,
@@ -483,6 +507,7 @@ impl OneTableApp {
                         local_nat: NatKind::Unknown,
                         peer_status: HashMap::new(),
                         last_speedtest: HashMap::new(),
+                        chat_messages: Vec::new(),
                     });
                     self.page = Page::InRoom;
                     Self::resize_viewport(ctx, ROOM_SIZE);
@@ -716,6 +741,26 @@ impl OneTableApp {
                         room.last_speedtest.insert(res.peer_id.clone(), res);
                     }
                     self.set_status(summary, false);
+                }
+                KernelEvent::ChatReceived { from_peer_id, text } => {
+                    if let Some(room) = &mut self.active_room {
+                        let sender = room
+                            .peers
+                            .iter()
+                            .find(|p| p.identity.peer_id == from_peer_id)
+                            .map(|p| p.identity.display_name.clone())
+                            .unwrap_or_else(|| "成员".to_string());
+                        room.chat_messages.push(ChatMessage {
+                            time: now_hms(),
+                            sender,
+                            text,
+                            is_me: false,
+                        });
+                        if room.chat_messages.len() > 200 {
+                            let drop_n = room.chat_messages.len() - 200;
+                            room.chat_messages.drain(0..drop_n);
+                        }
+                    }
                 }
             }
         }
@@ -1043,7 +1088,7 @@ impl OneTableApp {
                                     ui,
                                     &mut self.join_room_id,
                                     input_w,
-                                    "输入房间号直接加入",
+                                    "粘贴房间链接或房间号加入",
                                     false,
                                 );
                                 let enter_join = resp.lost_focus()
@@ -1055,11 +1100,13 @@ impl OneTableApp {
                                         .clicked()
                                 {
                                     if self.save_nickname().is_some() {
-                                        if self.join_room_id.trim().is_empty() {
-                                            self.set_status("请输入房间号", true);
-                                        } else {
-                                            self.page = Page::OnlineRoom { is_host: false };
-                                            self.set_status("就绪", false);
+                                        match direct::parse_room_link_or_id(&self.join_room_id) {
+                                            Ok((rid, pw)) => {
+                                                self.join_room_id = rid;
+                                                self.room_password = pw.unwrap_or_default();
+                                                self.start_online_action(ctx, false);
+                                            }
+                                            Err(e) => self.set_status(e, true),
                                         }
                                     }
                                 }
@@ -1231,7 +1278,10 @@ impl OneTableApp {
                         );
                     });
                 } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                    .id_salt("member_scroll")
+                    .max_height(210.0)
+                    .show(ui, |ui| {
                         for r in &self.lobby_rooms {
                             egui::Frame::NONE
                                 .fill(egui::Color32::from_rgb(247, 247, 248))
@@ -1535,6 +1585,8 @@ impl OneTableApp {
         let my_direct_link = room.my_direct_link.clone();
         let room_title = room.summary.name.clone();
         let room_id = room.summary.id.clone();
+        let room_pw = room.room_password.clone();
+        let my_name = room.self_peer.identity.display_name.clone();
         let my_id = room.self_peer.identity.peer_id.clone();
         let my_ip = room
             .self_peer
@@ -1563,6 +1615,7 @@ impl OneTableApp {
         let mut set_relay_cmd: Option<Option<String>> = None;
         let mut test_peer_id: Option<String> = None;
         let mut export_logs_clicked = false;
+        let mut send_chat_clicked = false;
 
         // Top bar
         egui::TopBottomPanel::top("room_top_bar")
@@ -1605,7 +1658,20 @@ impl OneTableApp {
                                 .size(12.0)
                                 .monospace(),
                         );
-                        if ui.add_sized([40.0, 20.0], egui::Button::new("复制")).clicked() {
+                        if let Some(ref pw) = room_pw {
+                            if !pw.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("密码 {pw}"))
+                                        .size(12.0)
+                                        .monospace()
+                                        .color(egui::Color32::from_rgb(217, 119, 6)),
+                                );
+                            }
+                        }
+                        if ui
+                            .add_sized([64.0, 20.0], egui::Button::new("复制链接"))
+                            .clicked()
+                        {
                             copy_clicked = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1760,7 +1826,10 @@ impl OneTableApp {
                     });
                 ui.add_space(2.0);
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("member_scroll")
+                    .max_height(210.0)
+                    .show(ui, |ui| {
                     for (peer, is_me) in &all_members {
                         let pid = &peer.identity.peer_id;
                         let is_peer_host = pid == &host_id;
@@ -1975,11 +2044,111 @@ impl OneTableApp {
                         ui.add_space(4.0);
                     }
                 });
+
+                ui.add_space(10.0);
+                Self::render_section_header(ui, "聊天室");
+                ui.add_space(4.0);
+
+                let chat_msgs: Vec<ChatMessage> = self
+                    .active_room
+                    .as_ref()
+                    .map(|r| r.chat_messages.clone())
+                    .unwrap_or_default();
+                let chat_h = (ui.available_height() - ROW_H - 10.0).max(90.0);
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("chat_scroll")
+                            .stick_to_bottom(true)
+                            .max_height(chat_h)
+                            .min_scrolled_height(chat_h)
+                            .show(ui, |ui| {
+                                if chat_msgs.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("暂无消息，直接发送文字即可")
+                                            .size(11.5)
+                                            .color(egui::Color32::GRAY),
+                                    );
+                                } else {
+                                    for m in &chat_msgs {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(&m.time)
+                                                    .size(10.5)
+                                                    .monospace()
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("{}:", m.sender))
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(if m.is_me {
+                                                        egui::Color32::from_rgb(37, 99, 235)
+                                                    } else {
+                                                        egui::Color32::from_rgb(24, 24, 27)
+                                                    }),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&m.text)
+                                                    .size(12.0)
+                                                    .color(egui::Color32::from_rgb(39, 39, 42)),
+                                            );
+                                        });
+                                    }
+                                }
+                            });
+                    });
+
+                ui.add_space(6.0);
+                let gap = ui.spacing().item_spacing.x;
+                let total_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let input_w = (total_w - 56.0 - gap).max(80.0);
+                        let resp = Self::fixed_input(
+                            ui,
+                            &mut self.chat_input,
+                            input_w,
+                            "输入文字消息，回车发送…",
+                            false,
+                        );
+                        let enter_send =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter_send
+                            || ui.add_sized([56.0, ROW_H], egui::Button::new("发送")).clicked()
+                        {
+                            send_chat_clicked = true;
+                        }
+                    },
+                );
             });
 
         if copy_clicked {
-            ctx.copy_text(room_id.clone());
-            self.set_status(format!("已复制房间号：{room_id}"), false);
+            let link = direct::encode_room_link(&room_id, room_pw.as_deref());
+            ctx.copy_text(link);
+            self.set_status("已复制房间链接（含密码）", false);
+        }
+        if send_chat_clicked {
+            let text = self.chat_input.trim().to_string();
+            if !text.is_empty() {
+                if let Some(p2p) = &self.p2p {
+                    let _ = p2p.cmd_tx.send(KernelCmd::BroadcastChat(text.clone()));
+                }
+                if let Some(room) = &mut self.active_room {
+                    room.chat_messages.push(ChatMessage {
+                        time: now_hms(),
+                        sender: my_name,
+                        text,
+                        is_me: true,
+                    });
+                }
+                self.chat_input.clear();
+            }
         }
         if copy_direct_clicked {
             ctx.copy_text(my_direct_link);
@@ -2016,109 +2185,185 @@ impl OneTableApp {
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(14, 16)),
+                    .inner_margin(egui::Margin::symmetric(14, 14)),
             )
             .show(ctx, |ui| {
                 let gap = ui.spacing().item_spacing.x;
-                let total_w = ui.available_width();
+                let card_pad = 12.0;
+                let inner_w = (ui.available_width() - card_pad * 2.0).max(180.0);
 
-                Self::render_section_header(ui, "信令服务器");
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(total_w, ROW_H),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        Self::fixed_label(ui, "地址", LABEL_W);
-                        let input_w = (total_w - LABEL_W - gap).max(80.0);
-                        Self::fixed_input(
-                            ui,
-                            &mut self.server_url,
-                            input_w,
-                            crate::config::DEFAULT_SERVER_URL,
-                            false,
-                        );
-                    },
-                );
-
-                ui.add_space(12.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(total_w, ROW_H),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.add_space(LABEL_W + gap);
-                        if ui.add_sized([72.0, ROW_H], egui::Button::new("保存")).clicked() {
-                            let trimmed = self.server_url.trim().to_string();
-                            if trimmed.is_empty() {
-                                self.set_status("服务器地址不能为空", true);
-                            } else {
-                                self.server_url = trimmed.clone();
-                                self.config.server_url = trimmed;
-                                self.config.save();
-                                self.set_status("已保存设置", false);
-                                self.page = Page::Home;
-                            }
-                        }
-                        if ui
-                            .add_sized([84.0, ROW_H], egui::Button::new("恢复默认"))
-                            .clicked()
-                        {
-                            self.server_url = crate::config::DEFAULT_SERVER_URL.to_string();
-                        }
-                    },
-                );
-
-                ui.add_space(18.0);
-                Self::render_section_header(ui, "版本与日志");
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(total_w, ROW_H),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
+                // Card 1: Signaling Server
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
+                    .show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new(format!("当前 v{}", updater::LOCAL_VERSION))
-                                .size(12.0)
-                                .monospace()
-                                .color(egui::Color32::from_rgb(82, 82, 91)),
+                            egui::RichText::new("信令服务器")
+                                .size(12.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(24, 24, 27)),
                         );
                         ui.add_space(8.0);
-                        if self.available_update.is_some() {
-                            let btn = egui::Button::new(
-                                egui::RichText::new(if self.update_downloading {
-                                    "下载中…"
-                                } else {
-                                    "立即更新"
-                                })
-                                .color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(22, 163, 74))
-                            .min_size(egui::vec2(76.0, ROW_H));
-                            if ui.add_enabled(!self.update_downloading, btn).clicked() {
-                                install_clicked = true;
-                            }
-                        } else if ui
-                            .add_enabled(
-                                !self.update_checking && !self.update_downloading,
-                                egui::Button::new(if self.update_checking {
-                                    "检查中…"
-                                } else {
-                                    "检查更新"
-                                })
-                                .min_size(egui::vec2(76.0, ROW_H)),
-                            )
-                            .clicked()
-                        {
-                            check_clicked = true;
-                        }
-                        ui.add_space(6.0);
-                        if ui
-                            .add_sized([76.0, ROW_H], egui::Button::new("提取日志"))
-                            .on_hover_text("软件每次启动和关闭都会自动清空旧日志")
-                            .clicked()
-                        {
-                            export_logs_clicked = true;
-                        }
-                    },
-                );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                Self::fixed_input(
+                                    ui,
+                                    &mut self.server_url,
+                                    inner_w,
+                                    crate::config::DEFAULT_SERVER_URL,
+                                    false,
+                                );
+                            },
+                        );
+                        ui.add_space(8.0);
+                        let half_w = ((inner_w - gap) * 0.5).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_sized(
+                                        [half_w, ROW_H],
+                                        egui::Button::new(
+                                            egui::RichText::new("保存")
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(37, 99, 235)),
+                                    )
+                                    .clicked()
+                                {
+                                    let trimmed = self.server_url.trim().to_string();
+                                    if trimmed.is_empty() {
+                                        self.set_status("服务器地址不能为空", true);
+                                    } else {
+                                        self.server_url = trimmed.clone();
+                                        self.config.server_url = trimmed;
+                                        self.config.save();
+                                        self.set_status("已保存设置", false);
+                                        self.page = Page::Home;
+                                    }
+                                }
+                                if ui
+                                    .add_sized([half_w, ROW_H], egui::Button::new("恢复默认"))
+                                    .clicked()
+                                {
+                                    self.server_url = crate::config::DEFAULT_SERVER_URL.to_string();
+                                }
+                            },
+                        );
+                    });
+
+                ui.add_space(12.0);
+
+                // Card 2: Version & Updates
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("版本与更新")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(24, 24, 27)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "当前版本 v{}",
+                                            updater::LOCAL_VERSION
+                                        ))
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(113, 113, 122)),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if self.available_update.is_some() {
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(if self.update_downloading {
+                                                    "下载中…"
+                                                } else {
+                                                    "立即更新"
+                                                })
+                                                .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(22, 163, 74))
+                                            .min_size(egui::vec2(82.0, ROW_H));
+                                            if ui.add_enabled(!self.update_downloading, btn).clicked()
+                                            {
+                                                install_clicked = true;
+                                            }
+                                        } else if ui
+                                            .add_enabled(
+                                                !self.update_checking && !self.update_downloading,
+                                                egui::Button::new(if self.update_checking {
+                                                    "检查中…"
+                                                } else {
+                                                    "检查更新"
+                                                })
+                                                .min_size(egui::vec2(82.0, ROW_H)),
+                                            )
+                                            .clicked()
+                                        {
+                                            check_clicked = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    });
+
+                ui.add_space(12.0);
+
+                // Card 3: Diagnostics Log
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("诊断日志")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(24, 24, 27)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("启动与关闭时自动清空")
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(113, 113, 122)),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_sized(
+                                                [82.0, ROW_H],
+                                                egui::Button::new("提取日志"),
+                                            )
+                                            .clicked()
+                                        {
+                                            export_logs_clicked = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    });
             });
 
         if check_clicked {
@@ -2129,6 +2374,15 @@ impl OneTableApp {
             self.extract_logs(ctx);
         }
     }
+}
+
+fn now_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let local = secs.wrapping_add(8 * 3600);
+    format!("{:02}:{:02}", (local / 3600) % 24, (local / 60) % 60)
 }
 
 impl eframe::App for OneTableApp {
