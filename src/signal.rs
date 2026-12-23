@@ -330,3 +330,47 @@ fn set_read_timeout(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>, dur: Opti
         let _ = stream.set_read_timeout(dur);
     }
 }
+
+#[derive(Debug, Deserialize)]
+struct RoomsApiResponse {
+    ok: bool,
+    #[serde(default)]
+    data: Vec<RoomSummary>,
+}
+
+/// Fetches the public room lobby list from `<server_url>/api/rooms` on a background thread.
+pub fn fetch_rooms(
+    server_url: String,
+    egui_ctx: eframe::egui::Context,
+) -> Receiver<Result<Vec<RoomSummary>, String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let base = server_url.trim().trim_end_matches('/');
+        let url = format!("{base}/api/rooms");
+        let mut cmd = std::process::Command::new("curl.exe");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let out = cmd
+            .args(["-fsSL", "-k", "--max-time", "6", &url])
+            .output();
+
+        let res = match out {
+            Ok(o) if o.status.success() => match serde_json::from_slice::<RoomsApiResponse>(&o.stdout) {
+                Ok(parsed) if parsed.ok => Ok(parsed.data),
+                _ => Err("大厅数据格式无效".to_string()),
+            },
+            Ok(o) => {
+                let msg = String::from_utf8_lossy(&o.stderr);
+                let brief = msg.lines().next().unwrap_or("服务器无响应").trim();
+                Err(format!("获取大厅失败：{brief}"))
+            }
+            Err(_) => Err("无法调用 curl.exe 获取大厅".to_string()),
+        };
+        let _ = tx.send(res);
+        egui_ctx.request_repaint();
+    });
+    rx
+}

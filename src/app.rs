@@ -22,6 +22,7 @@ const LABEL_W: f32 = 46.0;
 enum Page {
     Home,
     Settings,
+    Lobby,
     OnlineRoom { is_host: bool },
     InRoom,
 }
@@ -84,6 +85,11 @@ pub struct OneTableApp {
     // Direct TCP file transfer
     file_transfers: FileTransferManager,
 
+    // Online server room lobby
+    lobby_rooms: Vec<RoomSummary>,
+    lobby_loading: bool,
+    lobby_rx: Option<std::sync::mpsc::Receiver<Result<Vec<RoomSummary>, String>>>,
+
     status_text: String,
     status_is_error: bool,
 }
@@ -118,6 +124,9 @@ impl OneTableApp {
             update_downloading: false,
             available_update: None,
             file_transfers: FileTransferManager::new(),
+            lobby_rooms: Vec::new(),
+            lobby_loading: false,
+            lobby_rx: None,
             status_text: "就绪".to_string(),
             status_is_error: false,
         }
@@ -1356,6 +1365,238 @@ impl OneTableApp {
         );
     }
 
+    fn open_lobby(&mut self, ctx: &egui::Context) {
+        if self.save_nickname().is_none() {
+            return;
+        }
+        self.page = Page::Lobby;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(440.0, 460.0)));
+        self.refresh_lobby(ctx);
+    }
+
+    fn refresh_lobby(&mut self, ctx: &egui::Context) {
+        self.lobby_loading = true;
+        self.status_is_error = false;
+        self.status_text = "正在刷新房间大厅…".to_string();
+        self.lobby_rx = Some(signal::fetch_rooms(
+            self.config.server_url.clone(),
+            ctx.clone(),
+        ));
+    }
+
+    fn poll_lobby(&mut self) {
+        let Some(rx) = &self.lobby_rx else {
+            return;
+        };
+        if let Ok(res) = rx.try_recv() {
+            self.lobby_loading = false;
+            self.lobby_rx = None;
+            match res {
+                Ok(rooms) => {
+                    self.status_is_error = false;
+                    self.status_text = format!("大厅共 {} 个房间", rooms.len());
+                    self.lobby_rooms = rooms;
+                }
+                Err(e) => {
+                    self.status_is_error = true;
+                    self.status_text = e;
+                }
+            }
+        }
+    }
+
+    fn render_lobby(&mut self, ctx: &egui::Context) {
+        let mut go_back = false;
+        let mut do_refresh = false;
+        let mut go_create = false;
+        let mut join_direct: Option<String> = None;
+        let mut join_with_pw: Option<String> = None;
+
+        egui::TopBottomPanel::top("lobby_top_bar")
+            .exact_height(34.0)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(245, 245, 245))
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(egui::RichText::new("房间大厅").strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_sized([46.0, 22.0], egui::Button::new("返回")).clicked() {
+                            go_back = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.lobby_loading,
+                                egui::Button::new(if self.lobby_loading { "刷新中" } else { "刷新" })
+                                    .min_size(egui::vec2(52.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            do_refresh = true;
+                        }
+                    });
+                });
+            });
+
+        self.render_status_bar(ctx);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
+            )
+            .show(ctx, |ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let total_w = ui.available_width();
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add_sized([BTN_LEFT_W, ROW_H], egui::Button::new("创建房间"))
+                            .clicked()
+                        {
+                            go_create = true;
+                        }
+                        let input_w = (total_w - BTN_LEFT_W - BTN_JOIN_W - gap * 2.0).max(80.0);
+                        let resp = Self::fixed_input(
+                            ui,
+                            &mut self.join_room_id,
+                            input_w,
+                            "输入房间号",
+                            false,
+                        );
+                        let enter_join =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter_join
+                            || ui
+                                .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
+                                .clicked()
+                        {
+                            let rid = self.join_room_id.trim().to_string();
+                            if !rid.is_empty() {
+                                join_with_pw = Some(rid);
+                            }
+                        }
+                    },
+                );
+
+                ui.add_space(12.0);
+                Self::render_section_header(
+                    ui,
+                    &format!("当前房间（{}）", self.lobby_rooms.len()),
+                );
+                ui.add_space(6.0);
+
+                if self.lobby_rooms.is_empty() {
+                    ui.add_space(24.0);
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            egui::RichText::new(if self.lobby_loading {
+                                "加载中…"
+                            } else {
+                                "大厅暂无房间，点击上方创建"
+                            })
+                            .size(12.0)
+                            .color(egui::Color32::GRAY),
+                        );
+                    });
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for r in &self.lobby_rooms {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(247, 247, 248))
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(ui.available_width(), 24.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&r.name).strong().size(12.5),
+                                            );
+                                            if r.has_password {
+                                                ui.label(
+                                                    egui::RichText::new("[加密]")
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(217, 119, 6)),
+                                                );
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} · {}",
+                                                    r.host_name, r.id
+                                                ))
+                                                .size(11.0)
+                                                .color(egui::Color32::GRAY),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add_sized(
+                                                            [46.0, 22.0],
+                                                            egui::Button::new("加入"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if r.has_password {
+                                                            join_with_pw = Some(r.id.clone());
+                                                        } else {
+                                                            join_direct = Some(r.id.clone());
+                                                        }
+                                                    }
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} 人",
+                                                            r.member_count
+                                                        ))
+                                                        .size(11.5)
+                                                        .monospace()
+                                                        .color(egui::Color32::from_rgb(82, 82, 91)),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+                }
+            });
+
+        if go_back {
+            self.page = Page::Home;
+            self.status_is_error = false;
+            self.status_text = "就绪".to_string();
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(360.0, 270.0)));
+        } else if do_refresh {
+            self.refresh_lobby(ctx);
+        } else if go_create {
+            self.page = Page::OnlineRoom { is_host: true };
+            self.status_is_error = false;
+            self.status_text = "就绪".to_string();
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(360.0, 270.0)));
+        } else if let Some(rid) = join_direct {
+            self.join_room_id = rid;
+            self.room_password.clear();
+            self.start_online_action(ctx, false);
+        } else if let Some(rid) = join_with_pw {
+            self.join_room_id = rid;
+            self.page = Page::OnlineRoom { is_host: false };
+            self.status_is_error = false;
+            self.status_text = "就绪".to_string();
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(360.0, 270.0)));
+        }
+    }
+
     fn render_home(&mut self, ctx: &egui::Context) {
         self.render_top_bar(ctx, "oneTable", false, true);
 
@@ -1383,7 +1624,26 @@ impl OneTableApp {
 
                 ui.add_space(16.0);
 
-                Self::render_section_header(ui, "通过服务器");
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("通过服务器")
+                                .size(11.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(82, 82, 91)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_sized([46.0, 18.0], egui::Button::new(egui::RichText::new("大厅").size(11.0)))
+                                .clicked()
+                            {
+                                self.open_lobby(ctx);
+                            }
+                        });
+                    },
+                );
                 ui.add_space(8.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(total_w, ROW_H),
@@ -2379,10 +2639,12 @@ impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_signal(ctx);
         self.poll_updater(ctx);
+        self.poll_lobby();
         self.file_transfers.poll();
         match self.page {
             Page::Home => self.render_home(ctx),
             Page::Settings => self.render_settings(ctx),
+            Page::Lobby => self.render_lobby(ctx),
             Page::OnlineRoom { is_host } => self.render_online_room(ctx, is_host),
             Page::InRoom => self.render_in_room(ctx),
         }
