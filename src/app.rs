@@ -21,7 +21,7 @@ const ROW_H: f32 = 28.0;
 const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
-const HOME_SIZE: [f32; 2] = [400.0, 390.0];
+const HOME_SIZE: [f32; 2] = [380.0, 290.0];
 const ROOM_SIZE: [f32; 2] = [520.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
 const COL_NAT_W: f32 = 104.0;
@@ -35,6 +35,12 @@ enum Page {
     Lobby,
     OnlineRoom { is_host: bool },
     InRoom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeTab {
+    Server,
+    Direct,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +117,7 @@ pub struct OneTableApp {
     direct_link_input: String,
     // In-room text chat input
     chat_input: String,
+    home_tab: HomeTab,
     room_tab: RoomTab,
     unread_chat: usize,
 
@@ -152,6 +159,7 @@ impl OneTableApp {
             join_room_id: String::new(),
             direct_link_input: String::new(),
             chat_input: String::new(),
+            home_tab: HomeTab::Server,
             room_tab: RoomTab::Members,
             unread_chat: 0,
             signal: None,
@@ -1077,183 +1085,200 @@ impl OneTableApp {
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(14, 14)),
+                    .inner_margin(egui::Margin::symmetric(16, 14)),
             )
             .show(ctx, |ui| {
                 let gap = ui.spacing().item_spacing.x;
-                let card_pad = 12.0;
-                let inner_w = (ui.available_width() - card_pad * 2.0).max(180.0);
+                let total_w = ui.available_width();
 
-                // 1. Identity card
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(247, 247, 248))
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 10))
-                    .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                Self::fixed_label(ui, "昵称", LABEL_W);
-                                let input_w = (inner_w - LABEL_W - gap).max(80.0);
-                                Self::fixed_input(
-                                    ui,
-                                    &mut self.nickname,
-                                    input_w,
-                                    "输入显示昵称",
-                                    false,
-                                );
-                            },
-                        );
-                    });
+                // 1. Compact Nickname row
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        Self::fixed_label(ui, "昵称", LABEL_W);
+                        let input_w = (total_w - LABEL_W - gap).max(80.0);
+                        Self::fixed_input(ui, &mut self.nickname, input_w, "输入显示昵称", false);
+                    },
+                );
 
                 ui.add_space(12.0);
 
-                // 2. Primary Card: Signaling Server
+                // 2. Clean 2-tab switcher (same visual style as room tabs)
+                let tab_w = ((total_w - gap) * 0.5).max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let s_active = self.home_tab == HomeTab::Server;
+                        let s_btn = egui::Button::new(
+                            egui::RichText::new("联机房间")
+                                .size(12.5)
+                                .strong()
+                                .color(if s_active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(63, 63, 70)
+                                }),
+                        )
+                        .fill(if s_active {
+                            egui::Color32::from_rgb(37, 99, 235)
+                        } else {
+                            egui::Color32::from_rgb(244, 244, 245)
+                        })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::vec2(tab_w, 28.0));
+                        if ui.add(s_btn).clicked() {
+                            self.home_tab = HomeTab::Server;
+                        }
+
+                        let d_active = self.home_tab == HomeTab::Direct;
+                        let d_btn = egui::Button::new(
+                            egui::RichText::new("无服务器直连")
+                                .size(12.5)
+                                .strong()
+                                .color(if d_active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(63, 63, 70)
+                                }),
+                        )
+                        .fill(if d_active {
+                            egui::Color32::from_rgb(37, 99, 235)
+                        } else {
+                            egui::Color32::from_rgb(244, 244, 245)
+                        })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::vec2(tab_w, 28.0));
+                        if ui.add(d_btn).clicked() {
+                            self.home_tab = HomeTab::Direct;
+                        }
+                    },
+                );
+
+                ui.add_space(12.0);
+
+                // 3. Active tab body (calm, focused, zero clutter)
+                let card_pad = 12.0;
+                let inner_w = (total_w - card_pad * 2.0).max(160.0);
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(247, 247, 248))
                     .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 14))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("联机房间")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(24, 24, 27)),
-                            );
-                            ui.label(
-                                egui::RichText::new("信令大厅 · 自动打洞")
-                                    .size(11.0)
-                                    .color(egui::Color32::from_rgb(113, 113, 122)),
-                            );
-                        });
-                        ui.add_space(8.0);
-
-                        let half_w = ((inner_w - gap) * 0.5).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_sized(
-                                        [half_w, ROW_H],
-                                        egui::Button::new(
-                                            egui::RichText::new("浏览大厅")
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .fill(egui::Color32::from_rgb(37, 99, 235)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.open_lobby(ctx);
-                                }
-                                if ui
-                                    .add_sized([half_w, ROW_H], egui::Button::new("创建房间"))
-                                    .clicked()
-                                {
-                                    if self.save_nickname().is_some() {
-                                        self.page = Page::OnlineRoom { is_host: true };
-                                        self.set_status("就绪", false);
-                                    }
-                                }
-                            },
-                        );
-
-                        ui.add_space(8.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let input_w = (inner_w - BTN_JOIN_W - gap).max(80.0);
-                                let resp = Self::fixed_input(
-                                    ui,
-                                    &mut self.join_room_id,
-                                    input_w,
-                                    "粘贴房间链接或房间号加入",
-                                    false,
-                                );
-                                let enter_join = resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                                if enter_join
-                                    || ui
-                                        .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
+                        if self.home_tab == HomeTab::Server {
+                            let half_w = ((inner_w - gap) * 0.5).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, ROW_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized([half_w, ROW_H], egui::Button::new("浏览大厅"))
                                         .clicked()
-                                {
-                                    if self.save_nickname().is_some() {
-                                        match direct::parse_room_link_or_id(&self.join_room_id) {
-                                            Ok((rid, pw)) => {
-                                                self.join_room_id = rid;
-                                                self.room_password = pw.unwrap_or_default();
-                                                self.start_online_action(ctx, false);
-                                            }
-                                            Err(e) => self.set_status(e, true),
+                                    {
+                                        self.open_lobby(ctx);
+                                    }
+                                    if ui
+                                        .add_sized([half_w, ROW_H], egui::Button::new("创建房间"))
+                                        .clicked()
+                                    {
+                                        if self.save_nickname().is_some() {
+                                            self.page = Page::OnlineRoom { is_host: true };
+                                            self.set_status("就绪", false);
                                         }
                                     }
-                                }
-                            },
-                        );
-                    });
-
-                ui.add_space(12.0);
-
-                // 3. Secondary Card: Serverless Direct Link
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(247, 247, 248))
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("无服务器直连")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(24, 24, 27)),
+                                },
                             );
-                            ui.label(
-                                egui::RichText::new("复制链接 · 点对点")
-                                    .size(11.0)
-                                    .color(egui::Color32::from_rgb(113, 113, 122)),
-                            );
-                        });
-                        ui.add_space(8.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_sized([BTN_LEFT_W, ROW_H], egui::Button::new("生成链接"))
-                                    .clicked()
-                                {
-                                    self.start_direct_room(ctx, None);
-                                }
 
-                                let input_w = (inner_w - BTN_LEFT_W - BTN_JOIN_W - gap * 2.0).max(80.0);
-                                let resp = Self::fixed_input(
-                                    ui,
-                                    &mut self.direct_link_input,
-                                    input_w,
-                                    "onetable://...",
-                                    false,
-                                );
-                                let enter_direct = resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.add_space(10.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, ROW_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let input_w = (inner_w - BTN_JOIN_W - gap).max(80.0);
+                                    let resp = Self::fixed_input(
+                                        ui,
+                                        &mut self.join_room_id,
+                                        input_w,
+                                        "粘贴房间链接或房间号加入",
+                                        false,
+                                    );
+                                    let enter_join = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                                if enter_direct
-                                    || ui
-                                        .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
-                                        .clicked()
-                                {
-                                    let raw = self.direct_link_input.trim().to_string();
-                                    if raw.is_empty() {
-                                        self.set_status("请粘贴直连链接", true);
-                                    } else {
-                                        self.start_direct_room(ctx, Some(raw));
+                                    if enter_join
+                                        || ui
+                                            .add_sized(
+                                                [BTN_JOIN_W, ROW_H],
+                                                egui::Button::new("加入"),
+                                            )
+                                            .clicked()
+                                    {
+                                        if self.save_nickname().is_some() {
+                                            match direct::parse_room_link_or_id(&self.join_room_id)
+                                            {
+                                                Ok((rid, pw)) => {
+                                                    self.join_room_id = rid;
+                                                    self.room_password = pw.unwrap_or_default();
+                                                    self.start_online_action(ctx, false);
+                                                }
+                                                Err(e) => self.set_status(e, true),
+                                            }
+                                        }
                                     }
-                                }
-                            },
-                        );
+                                },
+                            );
+                        } else {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, ROW_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized(
+                                            [inner_w, ROW_H],
+                                            egui::Button::new("生成我的直连链接"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_direct_room(ctx, None);
+                                    }
+                                },
+                            );
+
+                            ui.add_space(10.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, ROW_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let input_w = (inner_w - BTN_JOIN_W - gap).max(80.0);
+                                    let resp = Self::fixed_input(
+                                        ui,
+                                        &mut self.direct_link_input,
+                                        input_w,
+                                        "粘贴对方直连链接 onetable://...",
+                                        false,
+                                    );
+                                    let enter_direct = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                                    if enter_direct
+                                        || ui
+                                            .add_sized(
+                                                [BTN_JOIN_W, ROW_H],
+                                                egui::Button::new("加入"),
+                                            )
+                                            .clicked()
+                                    {
+                                        let raw = self.direct_link_input.trim().to_string();
+                                        if raw.is_empty() {
+                                            self.set_status("请粘贴直连链接", true);
+                                        } else {
+                                            self.start_direct_room(ctx, Some(raw));
+                                        }
+                                    }
+                                },
+                            );
+                        }
                     });
             });
     }
