@@ -117,6 +117,9 @@ pub struct OneTableApp {
     direct_link_input: String,
     // In-room text chat input
     chat_input: String,
+    ime_composing: bool,
+    ime_just_committed: bool,
+    last_saved_pos: Option<[f32; 2]>,
     home_tab: HomeTab,
     room_tab: RoomTab,
     unread_chat: usize,
@@ -149,6 +152,7 @@ impl OneTableApp {
         apply_compact_style(&cc.egui_ctx);
 
         let config = LocalConfig::load();
+        let last_saved_pos = config.window_pos;
         Self {
             nickname: config.nickname.clone(),
             server_url: config.server_url.clone(),
@@ -159,6 +163,9 @@ impl OneTableApp {
             join_room_id: String::new(),
             direct_link_input: String::new(),
             chat_input: String::new(),
+            ime_composing: false,
+            ime_just_committed: false,
+            last_saved_pos,
             home_tab: HomeTab::Server,
             room_tab: RoomTab::Members,
             unread_chat: 0,
@@ -2359,14 +2366,38 @@ impl OneTableApp {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             let input_w = (total_w - 56.0 - gap).max(80.0);
-                            let ime_composing = ui.input(|i| {
-                                i.events.iter().any(|e| {
-                                    matches!(
-                                        e,
-                                        egui::Event::Ime(egui::ImeEvent::Preedit(s)) if !s.is_empty()
-                                    )
-                                })
+                            let was_composing = self.ime_composing;
+                            let was_just_committed = self.ime_just_committed;
+
+                            // Update persistent IME composition state across frames (Sogou/Windows IME fix)
+                            let mut saw_commit = false;
+                            ui.input(|i| {
+                                for e in &i.events {
+                                    if let egui::Event::Ime(ev) = e {
+                                        match ev {
+                                            egui::ImeEvent::Preedit(s) => {
+                                                self.ime_composing = !s.is_empty();
+                                            }
+                                            egui::ImeEvent::Commit(_) => {
+                                                self.ime_composing = false;
+                                                saw_commit = true;
+                                            }
+                                            egui::ImeEvent::Disabled => {
+                                                self.ime_composing = false;
+                                            }
+                                            egui::ImeEvent::Enabled => {}
+                                        }
+                                    }
+                                }
                             });
+                            self.ime_just_committed = saw_commit;
+
+                            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let ime_busy = was_composing
+                                || self.ime_composing
+                                || was_just_committed
+                                || saw_commit;
+
                             let resp = Self::fixed_input(
                                 ui,
                                 &mut self.chat_input,
@@ -2374,12 +2405,20 @@ impl OneTableApp {
                                 "输入文字消息，回车发送…",
                                 false,
                             );
-                            let enter_send = !ime_composing
-                                && resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let btn_send =
-                                ui.add_sized([56.0, ROW_H], egui::Button::new("发送")).clicked();
-                            if enter_send || btn_send {
+
+                            // If Sogou/IME committed or confirmed on Enter, KEEP focus so text is never lost!
+                            if resp.lost_focus() && enter_pressed {
+                                if ime_busy {
+                                    resp.request_focus();
+                                } else {
+                                    send_chat_clicked = true;
+                                    resp.request_focus();
+                                }
+                            } else if saw_commit && !resp.has_focus() {
+                                resp.request_focus();
+                            }
+
+                            if ui.add_sized([56.0, ROW_H], egui::Button::new("发送")).clicked() {
                                 send_chat_clicked = true;
                                 resp.request_focus();
                             }
@@ -2642,6 +2681,12 @@ fn now_hms() -> String {
 
 impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Track window position in memory so we persist it cleanly on exit
+        if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+            if rect.min.x.is_finite() && rect.min.y.is_finite() {
+                self.last_saved_pos = Some([rect.min.x, rect.min.y]);
+            }
+        }
         self.poll_signal_and_kernel(ctx);
         self.poll_updater(ctx);
         self.poll_lobby();
@@ -2655,6 +2700,11 @@ impl eframe::App for OneTableApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Save last window position for next launch.
+        if self.last_saved_pos.is_some() {
+            self.config.window_pos = self.last_saved_pos;
+            self.config.save();
+        }
         // Ensure all session logs are wiped immediately when the window closes.
         logger::clear_all();
     }
