@@ -86,6 +86,8 @@ pub enum KernelCmd {
     RemovePeer(String),
     RefreshCandidates,
     RunSpeedtest(String),
+    /// Updates local virtual LAN membership flag broadcast in Ping/Pong heartbeats.
+    SetVlanJoined(bool),
     /// Generic upload to a single peer (auto single-path or multi-path striped).
     SendData {
         dst_peer_id: String,
@@ -159,6 +161,7 @@ pub enum KernelEvent {
         stats: TransferSnapshot,
         peer_nat: Option<NatKind>,
         peer_has_ipv6: Option<bool>,
+        peer_vlan_joined: Option<bool>,
     },
     NeedReconnectRefresh,
     SpeedtestDone(SpeedtestResult),
@@ -173,24 +176,40 @@ pub enum KernelEvent {
 }
 
 pub struct KernelHandle {
-    pub cmd_tx: UnboundedSender<KernelCmd>,
+    pub rt_cmd_tx: UnboundedSender<KernelCmd>,
+    pub bulk_cmd_tx: UnboundedSender<KernelCmd>,
     pub evt_rx: UnboundedReceiver<KernelEvent>,
 }
 
 impl KernelHandle {
-    /// Unified upload interface to one peer. Kernel handles routing, failover, and multipath striping.
-    #[allow(dead_code)]
+    /// Send a control/management command on the high-priority queue.
+    pub fn cmd(&self, cmd: KernelCmd) {
+        let _ = self.rt_cmd_tx.send(cmd);
+    }
+
+    /// Unified upload interface to one peer. `Control`/`Realtime` (games, voice, chat)
+    /// always preempt `Stream`/`Bulk` (video, files) via dual-priority kernel queues.
     pub fn send(&self, dst_peer_id: String, class: TrafficClass, payload: Vec<u8>) {
-        let _ = self.cmd_tx.send(KernelCmd::SendData {
+        let cmd = KernelCmd::SendData {
             dst_peer_id,
             class,
             payload,
-        });
+        };
+        if matches!(class, TrafficClass::Control | TrafficClass::Realtime) {
+            let _ = self.rt_cmd_tx.send(cmd);
+        } else {
+            let _ = self.bulk_cmd_tx.send(cmd);
+        }
     }
 
     /// Unified broadcast upload interface to all room peers.
     pub fn broadcast(&self, class: TrafficClass, payload: Vec<u8>) {
-        let _ = self.cmd_tx.send(KernelCmd::BroadcastData { class, payload });
+        let cmd = KernelCmd::BroadcastData { class, payload };
+        if matches!(class, TrafficClass::Control | TrafficClass::Realtime) {
+            let _ = self.rt_cmd_tx.send(cmd);
+        } else {
+            let _ = self.bulk_cmd_tx.send(cmd);
+        }
     }
 }
 
@@ -484,7 +503,7 @@ fn emit_peer_state(
     link: &mut PeerLink,
     now: Instant,
     route: &ActiveRoute,
-    peer_net: Option<(NatKind, bool)>,
+    peer_net: Option<(NatKind, bool, bool)>,
     emit: &impl Fn(KernelEvent),
 ) {
     link.stats.maybe_roll(now);
@@ -502,11 +521,13 @@ fn emit_peer_state(
         stats: link.stats.snapshot(),
         peer_nat: peer_net.map(|x| x.0),
         peer_has_ipv6: peer_net.map(|x| x.1),
+        peer_vlan_joined: peer_net.map(|x| x.2),
     });
 }
 
 pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> KernelHandle {
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
+    let (rt_cmd_tx, mut rt_cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
+    let (bulk_cmd_tx, mut bulk_cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<KernelEvent>();
 
     let emit = move |ev: KernelEvent| {
@@ -550,7 +571,8 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
             let (mut local_candidates, _) =
                 gather_candidates_async(&sock_v4, sock_v6.as_ref(), &mut pending_stun, &emit).await;
             let mut local_nat_cur = NatKind::Unknown;
-            let mut peer_net_info: HashMap<String, (NatKind, bool)> = HashMap::new();
+            let mut local_vlan_joined = false;
+            let mut peer_net_info: HashMap<String, (NatKind, bool, bool)> = HashMap::new();
 
             let mut peers: HashMap<String, PeerLink> = HashMap::new();
             let mut active_test: Option<ActiveSpeedtest> = None;
@@ -568,7 +590,9 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
 
             loop {
                 tokio::select! {
-                    Some(cmd) = cmd_rx.recv() => {
+                    // Biased polling ensures Realtime (games/voice/control) ALWAYS preempts Bulk/Stream.
+                    biased;
+                    Some(cmd) = rt_cmd_rx.recv() => {
                         match cmd {
                             KernelCmd::UpdatePeer { peer_id, candidates, allow_relay } => {
                                 let entry = peers
@@ -584,6 +608,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                             }
                             KernelCmd::RemovePeer(pid) => {
                                 peers.remove(&pid);
+                                peer_net_info.remove(&pid);
                             }
                             KernelCmd::RefreshCandidates => {
                                 pending_stun.clear();
@@ -594,6 +619,10 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                             KernelCmd::RunSpeedtest(pid) => {
                                 logger::info("speedtest", format!("开始测速：{pid}（{SPEEDTEST_PROBES} 包）"));
                                 active_test = Some(ActiveSpeedtest::new(pid));
+                            }
+                            KernelCmd::SetVlanJoined(joined) => {
+                                local_vlan_joined = joined;
+                                logger::info("vlan", if joined { "已广播加入局域网状态" } else { "已广播退出局域网状态" });
                             }
                             KernelCmd::SendData {
                                 dst_peer_id,
@@ -655,6 +684,45 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                         }
                     }
 
+                    Some(cmd) = bulk_cmd_rx.recv() => {
+                        match cmd {
+                            KernelCmd::SendData {
+                                dst_peer_id,
+                                class,
+                                payload,
+                            } => {
+                                send_abstract_payload(
+                                    &sock_v4,
+                                    sock_v6.as_ref(),
+                                    &mut peers,
+                                    &self_peer_id,
+                                    &dst_peer_id,
+                                    class,
+                                    &payload,
+                                    &mut next_msg_id,
+                                )
+                                .await;
+                            }
+                            KernelCmd::BroadcastData { class, payload } => {
+                                let peer_ids: Vec<String> = peers.keys().cloned().collect();
+                                for pid in peer_ids {
+                                    send_abstract_payload(
+                                        &sock_v4,
+                                        sock_v6.as_ref(),
+                                        &mut peers,
+                                        &self_peer_id,
+                                        &pid,
+                                        class,
+                                        &payload,
+                                        &mut next_msg_id,
+                                    )
+                                    .await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
                     res = sock_v4.recv_from(&mut buf_v4) => {
                         if let Ok((n, from)) = res {
                             let pkt = &buf_v4[..n];
@@ -701,6 +769,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &self_peer_id,
                                     local_nat_cur,
                                     local_candidates.iter().any(|c| c.kind == "ipv6"),
+                                    local_vlan_joined,
                                     &mut active_test,
                                     &mut inbound_uploads,
                                     &mut outbound_down,
@@ -731,6 +800,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &self_peer_id,
                                     local_nat_cur,
                                     local_candidates.iter().any(|c| c.kind == "ipv6"),
+                                    local_vlan_joined,
                                     &mut active_test,
                                     &mut inbound_uploads,
                                     &mut outbound_down,
@@ -803,7 +873,11 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 seq,
                                 src: self_peer_id.clone(),
                                 dst: pid.clone(),
-                                payload: vec![local_nat_cur.to_byte(), has_v6_byte],
+                                payload: vec![
+                                    local_nat_cur.to_byte(),
+                                    has_v6_byte,
+                                    u8::from(local_vlan_joined),
+                                ],
                             }
                             .encode();
 
@@ -990,7 +1064,11 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
         });
     });
 
-    KernelHandle { cmd_tx, evt_rx }
+    KernelHandle {
+        rt_cmd_tx,
+        bulk_cmd_tx,
+        evt_rx,
+    }
 }
 
 /// Spawns a smooth token-bucket paced ramp flood (`15 → 35 → 65 → 100 Mbps`, 300 ms each)
@@ -1215,10 +1293,11 @@ async fn handle_incoming_frame(
     sock_v4: &Arc<UdpSocket>,
     sock_v6: Option<&Arc<UdpSocket>>,
     peers: &mut HashMap<String, PeerLink>,
-    peer_net_info: &mut HashMap<String, (NatKind, bool)>,
+    peer_net_info: &mut HashMap<String, (NatKind, bool, bool)>,
     self_peer_id: &str,
     local_nat: NatKind,
     local_has_v6: bool,
+    local_vlan_joined: bool,
     active_test: &mut Option<ActiveSpeedtest>,
     inbound_uploads: &mut HashMap<String, InboundUploadTrack>,
     outbound_down: &mut Option<OutboundDownFlood>,
@@ -1254,6 +1333,7 @@ async fn handle_incoming_frame(
                 self_peer_id,
                 local_nat,
                 local_has_v6,
+                local_vlan_joined,
                 active_test,
                 inbound_uploads,
                 outbound_down,
@@ -1281,9 +1361,14 @@ async fn handle_incoming_frame(
     match frame.kind {
         FrameKind::Ping => {
             if frame.payload.len() >= 2 {
+                let vlan = frame.payload.get(2).copied().unwrap_or(0) != 0;
                 peer_net_info.insert(
                     frame.src.clone(),
-                    (NatKind::from_byte(frame.payload[0]), frame.payload[1] != 0),
+                    (
+                        NatKind::from_byte(frame.payload[0]),
+                        frame.payload[1] != 0,
+                        vlan,
+                    ),
                 );
             }
             let pong = Frame {
@@ -1293,7 +1378,11 @@ async fn handle_incoming_frame(
                 seq: frame.seq,
                 src: self_peer_id.to_string(),
                 dst: frame.src.clone(),
-                payload: vec![local_nat.to_byte(), u8::from(local_has_v6)],
+                payload: vec![
+                    local_nat.to_byte(),
+                    u8::from(local_has_v6),
+                    u8::from(local_vlan_joined),
+                ],
             }
             .encode();
 
@@ -1315,9 +1404,14 @@ async fn handle_incoming_frame(
         }
         FrameKind::Pong => {
             if frame.payload.len() >= 2 {
+                let vlan = frame.payload.get(2).copied().unwrap_or(0) != 0;
                 peer_net_info.insert(
                     frame.src.clone(),
-                    (NatKind::from_byte(frame.payload[0]), frame.payload[1] != 0),
+                    (
+                        NatKind::from_byte(frame.payload[0]),
+                        frame.payload[1] != 0,
+                        vlan,
+                    ),
                 );
             }
             let Some(link) = peers.get_mut(&frame.src) else {

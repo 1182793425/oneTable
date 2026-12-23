@@ -15,6 +15,7 @@ use crate::{
         StartAction,
     },
     updater::{self, RemoteVersionInfo, UpdateEvent, UpdateHandle},
+    vlan::{VlanSession, VLAN_MAGIC},
 };
 
 const CHAT_MAGIC: &[u8; 4] = b"OTCH";
@@ -23,8 +24,9 @@ const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [380.0, 290.0];
-const ROOM_SIZE: [f32; 2] = [520.0, 560.0];
+const ROOM_SIZE: [f32; 2] = [560.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
+const COL_VLAN_W: f32 = 48.0;
 const COL_NAT_W: f32 = 104.0;
 const COL_LINK_W: f32 = 88.0;
 const LOBBY_SIZE: [f32; 2] = [460.0, 460.0];
@@ -58,6 +60,7 @@ struct PeerLinkStatus {
     loss_pct: f32,
     endpoint: Option<String>,
     stats: TransferSnapshot,
+    vlan_joined: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -130,6 +133,7 @@ pub struct OneTableApp {
     // Live signaling & smart transport kernel state
     signal: Option<SignalHandle>,
     p2p: Option<KernelHandle>,
+    vlan: Option<VlanSession>,
     active_room: Option<ActiveRoom>,
     connecting: bool,
     speedtesting_peer: Option<String>,
@@ -176,6 +180,7 @@ impl OneTableApp {
             unread_chat: 0,
             signal: None,
             p2p: None,
+            vlan: None,
             active_room: None,
             connecting: false,
             speedtesting_peer: None,
@@ -338,8 +343,11 @@ impl OneTableApp {
             None
         };
 
+        if let Some(v) = self.vlan.take() {
+            v.stop();
+        }
         if let Some(p2p) = self.p2p.take() {
-            let _ = p2p.cmd_tx.send(KernelCmd::Stop);
+            p2p.cmd(KernelCmd::Stop);
         }
         if let Some(sig) = self.signal.take() {
             let _ = sig.cmd_tx.send(SignalCmd::LeaveAndClose);
@@ -354,7 +362,7 @@ impl OneTableApp {
 
         let mut peers = Vec::new();
         if let Some(inv) = remote_invite {
-            let _ = p2p_handle.cmd_tx.send(KernelCmd::UpdatePeer {
+            p2p_handle.cmd(KernelCmd::UpdatePeer {
                 peer_id: inv.peer_id.clone(),
                 candidates: inv.candidates.clone(),
                 allow_relay: true,
@@ -437,7 +445,7 @@ impl OneTableApp {
             }
         };
         if let Some(p2p) = &self.p2p {
-            let _ = p2p.cmd_tx.send(KernelCmd::UpdatePeer {
+            p2p.cmd(KernelCmd::UpdatePeer {
                 peer_id: inv.peer_id.clone(),
                 candidates: inv.candidates.clone(),
                 allow_relay: true,
@@ -468,14 +476,70 @@ impl OneTableApp {
         }
     }
 
+    fn sync_vlan_routes(&self) {
+        let Some(vlan) = &self.vlan else { return };
+        let Some(room) = &self.active_room else {
+            return;
+        };
+        let mut map = HashMap::new();
+        for p in &room.peers {
+            if let Some(ip_str) = &p.identity.virtual_ip {
+                if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    map.insert(ip, p.identity.peer_id.clone());
+                }
+            }
+        }
+        vlan.update_routes(map);
+    }
+
+    fn toggle_vlan(&mut self) {
+        if let Some(v) = self.vlan.take() {
+            v.stop();
+            if let Some(p2p) = &self.p2p {
+                p2p.cmd(KernelCmd::SetVlanJoined(false));
+            }
+            self.set_status("已退出局域网服务", false);
+            return;
+        }
+        let (Some(p2p), Some(room)) = (&self.p2p, &self.active_room) else {
+            self.set_status("请先进入房间", true);
+            return;
+        };
+        let Some(my_ip) = room.self_peer.identity.virtual_ip.as_deref() else {
+            self.set_status("当前未分配虚拟 IP", true);
+            return;
+        };
+        let mut initial_routes = HashMap::new();
+        for p in &room.peers {
+            if let Some(ip_str) = &p.identity.virtual_ip {
+                if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    initial_routes.insert(ip, p.identity.peer_id.clone());
+                }
+            }
+        }
+        match VlanSession::start(my_ip, p2p.rt_cmd_tx.clone(), initial_routes) {
+            Ok(sess) => {
+                self.vlan = Some(sess);
+                p2p.cmd(KernelCmd::SetVlanJoined(true));
+                self.set_status(format!("已加入局域网服务（{my_ip}/24）"), false);
+            }
+            Err(e) => {
+                self.set_status(e, true);
+            }
+        }
+    }
+
     fn leave_room(&mut self, ctx: &egui::Context) {
         self.speedtesting_peer = None;
+        if let Some(v) = self.vlan.take() {
+            v.stop();
+        }
         let is_direct = self.active_room.as_ref().map(|r| r.is_direct).unwrap_or(false);
         if let Some(p2p) = self.p2p.take() {
             if is_direct {
-                let _ = p2p.cmd_tx.send(KernelCmd::BroadcastLeaveAndStop);
+                p2p.cmd(KernelCmd::BroadcastLeaveAndStop);
             } else {
-                let _ = p2p.cmd_tx.send(KernelCmd::Stop);
+                p2p.cmd(KernelCmd::Stop);
             }
         }
         if let Some(handle) = self.signal.take() {
@@ -546,7 +610,7 @@ impl OneTableApp {
             return;
         }
         if let Some(p2p) = &self.p2p {
-            let _ = p2p.cmd_tx.send(KernelCmd::RunSpeedtest(peer_id.clone()));
+            p2p.cmd(KernelCmd::RunSpeedtest(peer_id.clone()));
             self.speedtesting_peer = Some(peer_id);
             self.set_status("正在测试连接质量（30 包）…", false);
         }
@@ -582,13 +646,13 @@ impl OneTableApp {
                     );
 
                     if let Some(old_p2p) = self.p2p.take() {
-                        let _ = old_p2p.cmd_tx.send(KernelCmd::Stop);
+                        old_p2p.cmd(KernelCmd::Stop);
                     }
                     let p2p_handle =
                         kernel::start_kernel(self_peer.identity.peer_id.clone(), ctx.clone());
                     for p in &peers {
                         if !p.candidates.is_empty() {
-                            let _ = p2p_handle.cmd_tx.send(KernelCmd::UpdatePeer {
+                            p2p_handle.cmd(KernelCmd::UpdatePeer {
                                 peer_id: p.identity.peer_id.clone(),
                                 candidates: p.candidates.clone(),
                                 allow_relay: p.network.allow_relay,
@@ -629,7 +693,7 @@ impl OneTableApp {
                 SignalEvent::PeerJoined(peer) => {
                     if let Some(p2p) = &self.p2p {
                         if !peer.candidates.is_empty() {
-                            let _ = p2p.cmd_tx.send(KernelCmd::UpdatePeer {
+                            p2p.cmd(KernelCmd::UpdatePeer {
                                 peer_id: peer.identity.peer_id.clone(),
                                 candidates: peer.candidates.clone(),
                                 allow_relay: peer.network.allow_relay,
@@ -645,10 +709,11 @@ impl OneTableApp {
                         logger::info("room", format!("{name} 加入房间"));
                         self.set_status(format!("{name} 加入房间"), false);
                     }
+                    self.sync_vlan_routes();
                 }
                 SignalEvent::PeerLeft(peer_id) => {
                     if let Some(p2p) = &self.p2p {
-                        let _ = p2p.cmd_tx.send(KernelCmd::RemovePeer(peer_id.clone()));
+                        p2p.cmd(KernelCmd::RemovePeer(peer_id.clone()));
                     }
                     if let Some(room) = &mut self.active_room {
                         room.peers.retain(|p| p.identity.peer_id != peer_id);
@@ -658,6 +723,7 @@ impl OneTableApp {
                         logger::info("room", format!("成员离开：{peer_id}"));
                         self.set_status("有成员离开房间", false);
                     }
+                    self.sync_vlan_routes();
                 }
                 SignalEvent::PeerCandidatesUpdated {
                     peer_id,
@@ -665,7 +731,7 @@ impl OneTableApp {
                     network,
                 } => {
                     if let Some(p2p) = &self.p2p {
-                        let _ = p2p.cmd_tx.send(KernelCmd::UpdatePeer {
+                        p2p.cmd(KernelCmd::UpdatePeer {
                             peer_id: peer_id.clone(),
                             candidates: candidates.clone(),
                             allow_relay: network.as_ref().map(|n| n.allow_relay).unwrap_or(true),
@@ -694,8 +760,11 @@ impl OneTableApp {
                     }
                 }
                 SignalEvent::Kicked(reason) => {
+                    if let Some(v) = self.vlan.take() {
+                        v.stop();
+                    }
                     if let Some(p2p) = self.p2p.take() {
-                        let _ = p2p.cmd_tx.send(KernelCmd::Stop);
+                        p2p.cmd(KernelCmd::Stop);
                     }
                     self.signal = None;
                     self.active_room = None;
@@ -727,8 +796,11 @@ impl OneTableApp {
                     self.set_status(msg, true);
                 }
                 SignalEvent::Disconnected(reason) => {
+                    if let Some(v) = self.vlan.take() {
+                        v.stop();
+                    }
                     if let Some(p2p) = self.p2p.take() {
-                        let _ = p2p.cmd_tx.send(KernelCmd::Stop);
+                        p2p.cmd(KernelCmd::Stop);
                     }
                     self.signal = None;
                     self.connecting = false;
@@ -791,6 +863,7 @@ impl OneTableApp {
                     stats,
                     peer_nat,
                     peer_has_ipv6,
+                    peer_vlan_joined,
                 } => {
                     if let Some(room) = &mut self.active_room {
                         if let (Some(nat), Some(has_v6)) = (peer_nat, peer_has_ipv6) {
@@ -805,6 +878,11 @@ impl OneTableApp {
                                 p.network.has_ipv6 = has_v6;
                             }
                         }
+                        let prev_vlan = room
+                            .peer_status
+                            .get(&peer_id)
+                            .map(|s| s.vlan_joined)
+                            .unwrap_or(false);
                         let was_alive = room
                             .peer_status
                             .get(&peer_id)
@@ -821,6 +899,7 @@ impl OneTableApp {
                                 loss_pct,
                                 endpoint,
                                 stats,
+                                vlan_joined: peer_vlan_joined.unwrap_or(prev_vlan),
                             },
                         );
                         if alive && !was_alive {
@@ -851,7 +930,7 @@ impl OneTableApp {
                 }
                 KernelEvent::NeedReconnectRefresh => {
                     if let Some(p2p) = &self.p2p {
-                        let _ = p2p.cmd_tx.send(KernelCmd::RefreshCandidates);
+                        p2p.cmd(KernelCmd::RefreshCandidates);
                     }
                     self.set_status("检测到通道中断，正在刷新候选地址…", false);
                 }
@@ -888,7 +967,11 @@ impl OneTableApp {
                     payload,
                     ..
                 } => {
-                    if payload.len() > 4 && &payload[0..4] == CHAT_MAGIC {
+                    if payload.len() > 4 && &payload[0..4] == VLAN_MAGIC {
+                        if let Some(v) = &self.vlan {
+                            v.inject_inbound(&payload[4..]);
+                        }
+                    } else if payload.len() > 4 && &payload[0..4] == CHAT_MAGIC {
                         if let Ok(text) = String::from_utf8(payload[4..].to_vec()) {
                             if let Some(room) = &mut self.active_room {
                                 let sender = room
@@ -1991,6 +2074,19 @@ impl OneTableApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    let vlan_on = self.vlan.is_some();
+                    let vlan_label = if vlan_on {
+                        "退出局域网服务"
+                    } else {
+                        "加入局域网服务"
+                    };
+                    if ui
+                        .add(egui::Button::new(vlan_label).small())
+                        .on_hover_text("开启/关闭本机 WinTun 虚拟网卡（10.88.0.x/24，需管理员权限）")
+                        .clicked()
+                    {
+                        self.toggle_vlan();
+                    }
                     if ui
                         .add(egui::Button::new("本地测速 ↗").small())
                         .on_hover_text("在浏览器打开 test.ustc.edu.cn 测量本机公网宽带")
@@ -2149,6 +2245,14 @@ impl OneTableApp {
                                                 [COL_NAT_W, 16.0],
                                                 egui::Label::new(
                                                     egui::RichText::new("NAT")
+                                                        .size(11.0)
+                                                        .color(muted),
+                                                ),
+                                            );
+                                            ui.add_sized(
+                                                [COL_VLAN_W, 16.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new("组网")
                                                         .size(11.0)
                                                         .color(muted),
                                                 ),
@@ -2348,6 +2452,33 @@ impl OneTableApp {
                                                                     .size(11.5)
                                                                     .monospace()
                                                                     .color(nat_color),
+                                                            ),
+                                                        );
+                                                        let peer_vlan = if *is_me {
+                                                            self.vlan.is_some()
+                                                        } else {
+                                                            pstat
+                                                                .map(|s| s.vlan_joined)
+                                                                .unwrap_or(false)
+                                                        };
+                                                        ui.add_sized(
+                                                            [COL_VLAN_W, 20.0],
+                                                            egui::Label::new(
+                                                                egui::RichText::new(if peer_vlan {
+                                                                    "已加入"
+                                                                } else {
+                                                                    "未加入"
+                                                                })
+                                                                .size(11.0)
+                                                                .color(if peer_vlan {
+                                                                    egui::Color32::from_rgb(
+                                                                        22, 163, 74,
+                                                                    )
+                                                                } else {
+                                                                    egui::Color32::from_rgb(
+                                                                        161, 161, 170,
+                                                                    )
+                                                                }),
                                                             ),
                                                         );
                                                         ui.add_sized(
@@ -2840,6 +2971,9 @@ impl eframe::App for OneTableApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(v) = self.vlan.take() {
+            v.stop();
+        }
         // Save last window position for next launch.
         if self.last_saved_pos.is_some() {
             self.config.window_pos = self.last_saved_pos;

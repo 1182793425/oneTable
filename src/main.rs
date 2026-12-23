@@ -7,6 +7,7 @@ mod kernel;
 mod logger;
 mod signal;
 mod updater;
+mod vlan;
 
 use eframe::egui;
 

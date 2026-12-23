@@ -1,0 +1,389 @@
+//! Virtual LAN shell powered by WinTun (WireGuard's signed Windows L3 TUN driver).
+//!
+//! 100% decoupled from transport mechanics:
+//! - Outbound IPv4 packets from the `oneTable` virtual adapter (`10.88.0.x/24`, `MTU 1240`)
+//!   are forwarded via `KernelHandle::send` (unicast) or `KernelHandle::broadcast`
+//!   (broadcast `10.88.0.255` / `255.255.255.255` and multicast `224.0.0.0/4`, e.g. Minecraft
+//!   `224.0.2.60:4445`).
+//! - TCP SYN segments have their MSS option clamped to `<= 1200` to avoid fragmentation.
+//! - Broadcast/multicast packets are rate-limited per `(dst_ip, dst_port)` to prevent storms.
+//! - Inbound `OTVL`-prefixed packets from `KernelEvent::DataReceived` are injected straight back
+//!   into the WinTun adapter.
+
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    path::PathBuf,
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use crate::{
+    kernel::{KernelCmd, TrafficClass},
+    logger,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+pub const VLAN_MAGIC: &[u8; 4] = b"OTVL";
+pub const VLAN_ADAPTER_NAME: &str = "oneTable";
+pub const VLAN_MTU: u32 = 1240;
+pub const TCP_MSS_LIMIT: u16 = 1200;
+const WINTUN_DL_URL: &str = "https://121.36.250.174:8080/dl/wintun.dll";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Maps virtual IPv4 -> peer_id so outbound unicast packets route directly to the right peer.
+pub type VlanRouteTable = Arc<RwLock<HashMap<Ipv4Addr, String>>>;
+
+pub struct VlanSession {
+    pub local_ip: Ipv4Addr,
+    pub routes: VlanRouteTable,
+    stop_flag: Arc<AtomicBool>,
+    #[cfg(windows)]
+    adapter_session: Arc<wintun::Session>,
+}
+
+impl VlanSession {
+    pub fn start(
+        local_ip_str: &str,
+        rt_cmd_tx: UnboundedSender<KernelCmd>,
+        initial_routes: HashMap<Ipv4Addr, String>,
+    ) -> Result<Self, String> {
+        let local_ip: Ipv4Addr = local_ip_str
+            .parse()
+            .map_err(|_| format!("虚拟 IP 无效：{local_ip_str}"))?;
+
+        #[cfg(not(windows))]
+        {
+            let _ = (rt_cmd_tx, initial_routes);
+            return Err("虚拟局域网目前仅支持 Windows".to_string());
+        }
+
+        #[cfg(windows)]
+        {
+            let dll_path = ensure_wintun_dll()?;
+            let wintun = unsafe { wintun::load_from_path(&dll_path) }
+                .map_err(|e| format!("加载 wintun.dll 失败：{e}"))?;
+
+            // Recreate cleanly if a previous crashed run left an adapter behind.
+            let adapter = match wintun::Adapter::open(&wintun, VLAN_ADAPTER_NAME) {
+                Ok(a) => a,
+                Err(_) => wintun::Adapter::create(&wintun, VLAN_ADAPTER_NAME, "oneTable", None)
+                    .map_err(|e| {
+                        format!("创建虚拟网卡失败（请右键以管理员身份运行 oneTable）：{e}")
+                    })?,
+            };
+
+            let session = Arc::new(
+                adapter
+                    .start_session(wintun::MAX_RING_CAPACITY)
+                    .map_err(|e| format!("启动虚拟网卡会话失败：{e}"))?,
+            );
+
+            configure_adapter_ip_and_mtu(VLAN_ADAPTER_NAME, local_ip, VLAN_MTU)?;
+
+            let routes = Arc::new(RwLock::new(initial_routes));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+
+            let sess_r = Arc::clone(&session);
+            let routes_r = Arc::clone(&routes);
+            let stop_r = Arc::clone(&stop_flag);
+
+            thread::spawn(move || {
+                let mut limiter = BroadcastLimiter::default();
+                while !stop_r.load(Ordering::Relaxed) {
+                    let packet = match sess_r.receive_blocking() {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    };
+                    let raw = packet.bytes();
+                    if raw.len() < 20 || (raw[0] >> 4) != 4 {
+                        continue; // IPv4 only
+                    }
+
+                    let dst_ip = Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19]);
+                    if dst_ip == local_ip {
+                        continue;
+                    }
+
+                    let is_bcast_or_mcast = dst_ip.is_broadcast()
+                        || dst_ip.is_multicast()
+                        || (dst_ip.octets()[0] == 10
+                            && dst_ip.octets()[1] == 88
+                            && dst_ip.octets()[2] == 0
+                            && dst_ip.octets()[3] == 255);
+
+                    let mut payload = Vec::with_capacity(4 + raw.len());
+                    payload.extend_from_slice(VLAN_MAGIC);
+                    payload.extend_from_slice(raw);
+                    clamp_tcp_mss_in_place(&mut payload[4..], TCP_MSS_LIMIT);
+
+                    if is_bcast_or_mcast {
+                        let dst_port = extract_udp_dst_port(raw).unwrap_or(0);
+                        if !limiter.allow((dst_ip, dst_port), Instant::now()) {
+                            continue;
+                        }
+                        let _ = rt_cmd_tx.send(KernelCmd::BroadcastData {
+                            class: TrafficClass::Realtime,
+                            payload,
+                        });
+                    } else if let Some(target_peer) =
+                        routes_r.read().ok().and_then(|g| g.get(&dst_ip).cloned())
+                    {
+                        let _ = rt_cmd_tx.send(KernelCmd::SendData {
+                            dst_peer_id: target_peer,
+                            class: TrafficClass::Realtime,
+                            payload,
+                        });
+                    }
+                }
+            });
+
+            logger::info(
+                "vlan",
+                format!("WinTun 虚拟网卡已开启：{local_ip}/24 MTU={VLAN_MTU}"),
+            );
+            Ok(Self {
+                local_ip,
+                routes,
+                stop_flag,
+                adapter_session: session,
+            })
+        }
+    }
+
+    pub fn update_routes(&self, next: HashMap<Ipv4Addr, String>) {
+        if let Ok(mut g) = self.routes.write() {
+            *g = next;
+        }
+    }
+
+    /// Injects an inbound IPv4 packet (without `OTVL` prefix) directly into the local WinTun adapter.
+    pub fn inject_inbound(&self, ip_packet: &[u8]) {
+        #[cfg(windows)]
+        {
+            if ip_packet.len() < 20 || (ip_packet[0] >> 4) != 4 {
+                return;
+            }
+            if let Ok(mut buf) = self.adapter_session.allocate_send_packet(ip_packet.len() as u16) {
+                buf.bytes_mut().copy_from_slice(ip_packet);
+                clamp_tcp_mss_in_place(buf.bytes_mut(), TCP_MSS_LIMIT);
+                self.adapter_session.send_packet(buf);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ip_packet;
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        {
+            let _ = self.adapter_session.shutdown();
+        }
+        logger::info("vlan", "WinTun 虚拟网卡已关闭");
+    }
+}
+
+impl Drop for VlanSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(windows)]
+fn hidden_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(windows)]
+fn ensure_wintun_dll() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位程序路径：{e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "无法定位程序目录".to_string())?;
+    let dll = dir.join("wintun.dll");
+    if dll.exists() {
+        return Ok(dll);
+    }
+
+    logger::info("vlan", "未找到 wintun.dll，正在从服务器下载…");
+    let out = hidden_cmd("curl.exe")
+        .args([
+            "-fsSL",
+            "-k",
+            "--max-time",
+            "30",
+            "-o",
+            &dll.to_string_lossy(),
+            WINTUN_DL_URL,
+        ])
+        .output()
+        .map_err(|_| "未找到 wintun.dll，且无法调用 curl.exe 下载".to_string())?;
+
+    if out.status.success() && dll.exists() {
+        logger::info("vlan", "wintun.dll 下载完成");
+        Ok(dll)
+    } else {
+        let _ = std::fs::remove_file(&dll);
+        Err("下载 wintun.dll 失败，请手动放入程序同目录".to_string())
+    }
+}
+
+#[cfg(windows)]
+fn configure_adapter_ip_and_mtu(name: &str, ip: Ipv4Addr, mtu: u32) -> Result<(), String> {
+    let ip_s = ip.to_string();
+    let st = hidden_cmd("netsh")
+        .args([
+            "interface",
+            "ipv4",
+            "set",
+            "address",
+            &format!("name={name}"),
+            "source=static",
+            &format!("addr={ip_s}"),
+            "mask=255.255.255.0",
+            "store=active",
+        ])
+        .output()
+        .map_err(|e| format!("执行 netsh 配置虚拟 IP 失败：{e}"))?;
+
+    if !st.status.success() {
+        return Err("配置虚拟网卡 IP 失败，请以管理员身份运行 oneTable".to_string());
+    }
+
+    let _ = hidden_cmd("netsh")
+        .args([
+            "interface",
+            "ipv4",
+            "set",
+            "subinterface",
+            name,
+            &format!("mtu={mtu}"),
+            "store=active",
+        ])
+        .output();
+
+    Ok(())
+}
+
+/// Limits broadcast/multicast discovery packets to max 10 packets/sec per `(dst_ip, dst_port)`
+/// so Minecraft LAN discovery (`224.0.2.60:4445`) passes instantaneously while storms are blocked.
+#[derive(Default)]
+struct BroadcastLimiter {
+    windows: HashMap<(Ipv4Addr, u16), (Instant, u32)>,
+}
+
+impl BroadcastLimiter {
+    fn allow(&mut self, key: (Ipv4Addr, u16), now: Instant) -> bool {
+        let entry = self.windows.entry(key).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 < 10 {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn extract_udp_dst_port(ip_pkt: &[u8]) -> Option<u16> {
+    if ip_pkt.len() < 20 || ip_pkt[9] != 17 {
+        return None;
+    }
+    let ihl = ((ip_pkt[0] & 0x0f) as usize) * 4;
+    if ip_pkt.len() < ihl + 4 {
+        return None;
+    }
+    Some(u16::from_be_bytes([ip_pkt[ihl + 2], ip_pkt[ihl + 3]]))
+}
+
+/// Clamps TCP SYN MSS option down to `max_mss` in place with RFC 1624 incremental checksum fix.
+pub fn clamp_tcp_mss_in_place(ip_pkt: &mut [u8], max_mss: u16) {
+    if ip_pkt.len() < 20 || (ip_pkt[0] >> 4) != 4 || ip_pkt[9] != 6 {
+        return;
+    }
+    let ihl = ((ip_pkt[0] & 0x0f) as usize) * 4;
+    if ip_pkt.len() < ihl + 20 {
+        return;
+    }
+    let flags = ip_pkt[ihl + 13];
+    if flags & 0x02 == 0 {
+        return; // Not a SYN packet
+    }
+    let tcp_hdr_len = ((ip_pkt[ihl + 12] >> 4) as usize) * 4;
+    if tcp_hdr_len <= 20 || ip_pkt.len() < ihl + tcp_hdr_len {
+        return;
+    }
+    let mut off = ihl + 20;
+    let end = ihl + tcp_hdr_len;
+    while off < end {
+        let kind = ip_pkt[off];
+        if kind == 0 {
+            break; // End of options
+        }
+        if kind == 1 {
+            off += 1; // NOP
+            continue;
+        }
+        if off + 1 >= end {
+            break;
+        }
+        let opt_len = ip_pkt[off + 1] as usize;
+        if opt_len < 2 || off + opt_len > end {
+            break;
+        }
+        if kind == 2 && opt_len == 4 && off + 4 <= end {
+            let old_mss = u16::from_be_bytes([ip_pkt[off + 2], ip_pkt[off + 3]]);
+            if old_mss > max_mss {
+                let new_bytes = max_mss.to_be_bytes();
+                ip_pkt[off + 2] = new_bytes[0];
+                ip_pkt[off + 3] = new_bytes[1];
+
+                // RFC 1624 incremental TCP checksum update
+                let old_sum = u16::from_be_bytes([ip_pkt[ihl + 16], ip_pkt[ihl + 17]]);
+                let sum = (!old_sum as u32) + (!old_mss as u16 as u32) + (max_mss as u32);
+                let folded = (sum & 0xffff) + (sum >> 16);
+                let new_sum = !((folded + (folded >> 16)) as u16);
+                let sb = new_sum.to_be_bytes();
+                ip_pkt[ihl + 16] = sb[0];
+                ip_pkt[ihl + 17] = sb[1];
+            }
+            break;
+        }
+        off += opt_len;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_limiter_caps_per_second() {
+        let mut lim = BroadcastLimiter::default();
+        let now = Instant::now();
+        let key = (Ipv4Addr::new(224, 0, 2, 60), 4445);
+        for _ in 0..10 {
+            assert!(lim.allow(key, now));
+        }
+        assert!(!lim.allow(key, now));
+        assert!(lim.allow(key, now + Duration::from_secs(1)));
+    }
+}
