@@ -2297,30 +2297,42 @@ impl OneTableApp {
                             } else {
                                 for m in &chat_msgs {
                                     let is_self = m.sender_id == my_id;
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        ui.label(
-                                            egui::RichText::new(&m.time)
-                                                .size(time_font)
-                                                .monospace()
-                                                .color(egui::Color32::from_rgb(161, 161, 170)),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(format!("{}：", m.sender))
-                                                .size(msg_font)
-                                                .strong()
-                                                .color(if is_self {
-                                                    egui::Color32::from_rgb(37, 99, 235)
-                                                } else {
-                                                    egui::Color32::from_rgb(24, 24, 27)
-                                                }),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(&m.text)
-                                                .size(msg_font)
-                                                .color(egui::Color32::from_rgb(39, 39, 42)),
-                                        );
-                                    });
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(
+                                        &format!("{}  ", m.time),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::monospace(time_font),
+                                            color: egui::Color32::from_rgb(161, 161, 170),
+                                            valign: egui::Align::BOTTOM,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.append(
+                                        &format!("{}：", m.sender),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::proportional(msg_font),
+                                            color: if is_self {
+                                                egui::Color32::from_rgb(37, 99, 235)
+                                            } else {
+                                                egui::Color32::from_rgb(24, 24, 27)
+                                            },
+                                            valign: egui::Align::BOTTOM,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.append(
+                                        &m.text,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::proportional(msg_font),
+                                            color: egui::Color32::from_rgb(39, 39, 42),
+                                            valign: egui::Align::BOTTOM,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    ui.add(egui::Label::new(job).wrap());
                                     ui.add_space(3.0);
                                 }
                             }
