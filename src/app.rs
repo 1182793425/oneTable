@@ -469,8 +469,13 @@ impl OneTableApp {
 
     fn leave_room(&mut self, ctx: &egui::Context) {
         self.speedtesting_peer = None;
+        let is_direct = self.active_room.as_ref().map(|r| r.is_direct).unwrap_or(false);
         if let Some(p2p) = self.p2p.take() {
-            let _ = p2p.cmd_tx.send(KernelCmd::Stop);
+            if is_direct {
+                let _ = p2p.cmd_tx.send(KernelCmd::BroadcastLeaveAndStop);
+            } else {
+                let _ = p2p.cmd_tx.send(KernelCmd::Stop);
+            }
         }
         if let Some(handle) = self.signal.take() {
             let _ = handle.cmd_tx.send(SignalCmd::LeaveAndClose);
@@ -486,6 +491,53 @@ impl OneTableApp {
         logger::info("room", "已离开房间");
         self.set_status("已离开房间", false);
         Self::resize_viewport(ctx, HOME_SIZE);
+    }
+
+    /// Removes a peer from a direct room and deterministically promotes a new host
+    /// if the departed peer was the current host (all surviving peers agree on the same ID).
+    fn remove_direct_peer_and_rehost(&mut self, peer_id: &str, reason: &str) {
+        let mut msg = None;
+        if let Some(room) = &mut self.active_room {
+            if !room.is_direct {
+                return;
+            }
+            let departed_name = room
+                .peers
+                .iter()
+                .find(|p| p.identity.peer_id == peer_id)
+                .map(|p| p.identity.display_name.clone())
+                .unwrap_or_else(|| "成员".to_string());
+            let was_host = room.summary.host_id == peer_id;
+
+            room.peers.retain(|p| p.identity.peer_id != peer_id);
+            room.peer_status.remove(peer_id);
+            room.last_speedtest.remove(peer_id);
+            room.summary.member_count = room.peers.len() + 1;
+
+            if was_host {
+                let mut candidates: Vec<(&str, &str)> = vec![(
+                    room.self_peer.identity.peer_id.as_str(),
+                    room.self_peer.identity.display_name.as_str(),
+                )];
+                for p in &room.peers {
+                    candidates.push((p.identity.peer_id.as_str(), p.identity.display_name.as_str()));
+                }
+                if let Some((new_hid, new_hname)) = candidates.into_iter().min_by_key(|(id, _)| *id)
+                {
+                    let nh_id = new_hid.to_string();
+                    let nh_name = new_hname.to_string();
+                    room.summary.host_id = nh_id;
+                    room.summary.host_name = nh_name.clone();
+                    msg = Some(format!("{departed_name} {reason}，{nh_name} 成为新房主"));
+                }
+            } else {
+                msg = Some(format!("{departed_name} {reason}"));
+            }
+        }
+        if let Some(m) = msg {
+            logger::info("direct", &m);
+            self.set_status(m, false);
+        }
     }
 
     fn run_speedtest_for(&mut self, peer_id: String) {
@@ -820,6 +872,15 @@ impl OneTableApp {
                         room.last_speedtest.insert(res.peer_id.clone(), res);
                     }
                     self.set_status(summary, false);
+                }
+                KernelEvent::PeerExplicitLeft(peer_id) => {
+                    self.remove_direct_peer_and_rehost(&peer_id, "已离开房间");
+                }
+                KernelEvent::PeerTimedOut(peer_id) => {
+                    let is_direct = self.active_room.as_ref().map(|r| r.is_direct).unwrap_or(false);
+                    if is_direct {
+                        self.remove_direct_peer_and_rehost(&peer_id, "心跳超时，已移出房间");
+                    }
                 }
                 KernelEvent::ChatReceived { from_peer_id, text } => {
                     if let Some(room) = &mut self.active_room {

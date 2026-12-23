@@ -35,6 +35,7 @@ use crate::{
 
 const UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
 const CHAT_MAGIC: &[u8; 4] = b"OTCH";
+const LEAVE_MAGIC: &[u8; 4] = b"OTLV";
 const SPEEDTEST_MAGIC: &[u8; 4] = b"OTST";
 const SPEEDTEST_PROBES: u32 = 20;
 const SPEEDTEST_PAYLOAD_LEN: usize = 1360;
@@ -84,6 +85,8 @@ pub enum KernelCmd {
     RefreshCandidates,
     RunSpeedtest(String),
     BroadcastChat(String),
+    /// Notify all peers that we are leaving intentionally, then stop.
+    BroadcastLeaveAndStop,
     Stop,
 }
 
@@ -151,6 +154,8 @@ pub enum KernelEvent {
         from_peer_id: String,
         text: String,
     },
+    PeerExplicitLeft(String),
+    PeerTimedOut(String),
 }
 
 pub struct KernelHandle {
@@ -575,6 +580,26 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     .await;
                                 }
                             }
+                            KernelCmd::BroadcastLeaveAndStop => {
+                                let payload = LEAVE_MAGIC.to_vec();
+                                let now = Instant::now();
+                                let peer_ids: Vec<String> = peers.keys().cloned().collect();
+                                for pid in peer_ids {
+                                    send_speedtest_pkt(
+                                        &sock_v4,
+                                        sock_v6.as_ref(),
+                                        &mut peers,
+                                        &self_peer_id,
+                                        &pid,
+                                        0,
+                                        payload.clone(),
+                                        now,
+                                    )
+                                    .await;
+                                }
+                                logger::info("kernel", "已广播离开通知并停止内核");
+                                return;
+                            }
                             KernelCmd::Stop => {
                                 logger::info("kernel", "内核已停止");
                                 return;
@@ -676,8 +701,17 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                         let ids: Vec<String> = peers.keys().cloned().collect();
 
                         for pid in &ids {
+                            let mut timed_out = false;
                             if let Some(l) = peers.get_mut(pid) {
                                 l.sweep_timed_out_probes(now);
+                                timed_out = l.is_evict_timed_out(now);
+                            }
+                            if timed_out {
+                                peers.remove(pid);
+                                peer_net_info.remove(pid);
+                                logger::warn("kernel", format!("成员 {pid} 心跳超时（>15s），已移出"));
+                                emit(KernelEvent::PeerTimedOut(pid.clone()));
+                                continue;
                             }
                             let route = select_route(&mut peers, pid, now);
                             let is_probing = matches!(route, ActiveRoute::Probing);
@@ -1164,6 +1198,13 @@ async fn handle_incoming_frame(
             }
         }
         FrameKind::Data => {
+            if frame.payload.len() == 4 && &frame.payload[0..4] == LEAVE_MAGIC {
+                peers.remove(&frame.src);
+                peer_net_info.remove(&frame.src);
+                logger::info("kernel", format!("收到成员 {} 主动离开通知", frame.src));
+                emit(KernelEvent::PeerExplicitLeft(frame.src));
+                return;
+            }
             if frame.payload.len() > 4 && &frame.payload[0..4] == CHAT_MAGIC {
                 if let Ok(text) = String::from_utf8(frame.payload[4..].to_vec()) {
                     emit(KernelEvent::ChatReceived {

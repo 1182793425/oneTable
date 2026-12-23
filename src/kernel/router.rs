@@ -16,6 +16,7 @@ use std::{
 use crate::kernel::stats::PeerStats;
 
 pub const ALIVE_TIMEOUT: Duration = Duration::from_secs(6);
+pub const DIRECT_EVICT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const RECONNECT_REFRESH_COOLDOWN: Duration = Duration::from_secs(12);
 /// Require a competing direct path to beat the current active path by at least this
 /// margin (in virtual ms) before switching, preventing jitter-induced route flapping.
@@ -164,6 +165,7 @@ pub struct PeerLink {
     pub relay_srtt_ms: Option<f32>,
     pub relay_rttvar_ms: f32,
     pub was_direct_alive: bool,
+    pub last_any_pong: Option<Instant>,
     pub last_reconnect_request: Option<Instant>,
     pub seq: u64,
     pub sent_at: HashMap<u64, (Instant, Option<SocketAddr>)>,
@@ -182,6 +184,7 @@ impl PeerLink {
             relay_srtt_ms: None,
             relay_rttvar_ms: 0.0,
             was_direct_alive: false,
+            last_any_pong: None,
             last_reconnect_request: None,
             seq: 0,
             sent_at: HashMap::new(),
@@ -207,10 +210,12 @@ impl PeerLink {
             path.last_pong = Some(now);
         }
         self.was_direct_alive = true;
+        self.last_any_pong = Some(now);
     }
 
     pub fn record_relay_pong(&mut self, rtt_ms: Option<f32>, now: Instant) {
         self.last_relay_pong = Some(now);
+        self.last_any_pong = Some(now);
         if let Some(ms) = rtt_ms {
             match self.relay_srtt_ms {
                 None => {
@@ -328,6 +333,16 @@ impl PeerLink {
             );
         }
         (None, 0, 0.0)
+    }
+
+    /// Returns true when a previously connected peer has had no heartbeat for `DIRECT_EVICT_TIMEOUT`.
+    pub fn is_evict_timed_out(&self, now: Instant) -> bool {
+        if !self.was_direct_alive {
+            return false;
+        }
+        self.last_any_pong
+            .map(|t| now.duration_since(t) >= DIRECT_EVICT_TIMEOUT)
+            .unwrap_or(false)
     }
 
     pub fn should_request_reconnect(&mut self, now: Instant) -> bool {
