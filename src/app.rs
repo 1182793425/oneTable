@@ -37,6 +37,12 @@ enum Page {
     InRoom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomTab {
+    Members,
+    Chat,
+}
+
 #[derive(Clone)]
 struct PeerLinkStatus {
     mode: LinkMode,
@@ -85,6 +91,8 @@ pub struct OneTableApp {
     direct_link_input: String,
     // In-room text chat input
     chat_input: String,
+    room_tab: RoomTab,
+    unread_chat: usize,
 
     // Live signaling & smart transport kernel state
     signal: Option<SignalHandle>,
@@ -124,6 +132,8 @@ impl OneTableApp {
             join_room_id: String::new(),
             direct_link_input: String::new(),
             chat_input: String::new(),
+            room_tab: RoomTab::Members,
+            unread_chat: 0,
             signal: None,
             p2p: None,
             active_room: None,
@@ -366,6 +376,8 @@ impl OneTableApp {
             chat_messages: Vec::new(),
         });
         self.direct_link_input.clear();
+        self.room_tab = RoomTab::Members;
+        self.unread_chat = 0;
         self.page = Page::InRoom;
         self.set_status("正在探测本机直连地址…", false);
         Self::resize_viewport(ctx, ROOM_SIZE);
@@ -426,6 +438,8 @@ impl OneTableApp {
         }
         self.active_room = None;
         self.connecting = false;
+        self.room_tab = RoomTab::Members;
+        self.unread_chat = 0;
         self.page = Page::Home;
         logger::info("room", "已离开房间");
         self.set_status("已离开房间", false);
@@ -509,6 +523,8 @@ impl OneTableApp {
                         last_speedtest: HashMap::new(),
                         chat_messages: Vec::new(),
                     });
+                    self.room_tab = RoomTab::Members;
+                    self.unread_chat = 0;
                     self.page = Page::InRoom;
                     Self::resize_viewport(ctx, ROOM_SIZE);
                 }
@@ -760,6 +776,9 @@ impl OneTableApp {
                             let drop_n = room.chat_messages.len() - 200;
                             room.chat_messages.drain(0..drop_n);
                         }
+                    }
+                    if self.room_tab != RoomTab::Chat {
+                        self.unread_chat += 1;
                     }
                 }
             }
@@ -1239,7 +1258,7 @@ impl OneTableApp {
                             ui,
                             &mut self.join_room_id,
                             input_w,
-                            "输入房间号",
+                            "粘贴房间链接或房间号加入",
                             false,
                         );
                         let enter_join =
@@ -1249,9 +1268,18 @@ impl OneTableApp {
                                 .add_sized([BTN_JOIN_W, ROW_H], egui::Button::new("加入"))
                                 .clicked()
                         {
-                            let rid = self.join_room_id.trim().to_string();
-                            if !rid.is_empty() {
-                                join_with_pw = Some(rid);
+                            match direct::parse_room_link_or_id(&self.join_room_id) {
+                                Ok((rid, pw)) => {
+                                    join_with_pw = Some(rid);
+                                    if pw.is_some() {
+                                        self.room_password = pw.unwrap_or_default();
+                                        join_direct = join_with_pw.take();
+                                    } else {
+                                        self.room_password.clear();
+                                        join_direct = join_with_pw.take();
+                                    }
+                                }
+                                Err(e) => self.set_status(e, true),
                             }
                         }
                     },
@@ -1358,7 +1386,6 @@ impl OneTableApp {
             Self::resize_viewport(ctx, HOME_SIZE);
         } else if let Some(rid) = join_direct {
             self.join_room_id = rid;
-            self.room_password.clear();
             self.start_online_action(ctx, false);
         } else if let Some(rid) = join_with_pw {
             self.join_room_id = rid;
@@ -1644,45 +1671,67 @@ impl OneTableApp {
         // Room ID strip or Direct link strip
         if !is_direct {
             egui::TopBottomPanel::top("room_info_bar")
-                .exact_height(30.0)
+                .exact_height(32.0)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(250, 250, 250))
-                        .inner_margin(egui::Margin::symmetric(12, 3)),
+                        .inner_margin(egui::Margin::symmetric(12, 5)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("房间号 {room_id}"))
-                                .size(12.0)
-                                .monospace(),
-                        );
-                        if let Some(ref pw) = room_pw {
-                            if !pw.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(format!("密码 {pw}"))
+                    let total_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(total_w, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_sized(
+                                [0.0, 22.0],
+                                egui::Label::new(
+                                    egui::RichText::new(format!("房间号 {room_id}"))
                                         .size(12.0)
-                                        .monospace()
-                                        .color(egui::Color32::from_rgb(217, 119, 6)),
-                                );
-                            }
-                        }
-                        if ui
-                            .add_sized([64.0, 20.0], egui::Button::new("复制链接"))
-                            .clicked()
-                        {
-                            copy_clicked = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format!("本机 {my_ip}"))
-                                    .size(12.0)
-                                    .monospace()
-                                    .color(egui::Color32::from_rgb(82, 82, 91)),
+                                        .monospace(),
+                                )
+                                .selectable(false),
                             );
-                        });
-                    });
+                            if let Some(ref pw) = room_pw {
+                                if !pw.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.add_sized(
+                                        [0.0, 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("密码 {pw}"))
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(217, 119, 6)),
+                                        )
+                                        .selectable(false),
+                                    );
+                                }
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add_sized([64.0, 22.0], egui::Button::new("复制链接"))
+                                .clicked()
+                            {
+                                copy_clicked = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_sized(
+                                        [0.0, 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("本机 {my_ip}"))
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(82, 82, 91)),
+                                        )
+                                        .selectable(false),
+                                    );
+                                },
+                            );
+                        },
+                    );
                 });
         } else {
             egui::TopBottomPanel::top("direct_info_bar")
@@ -1776,7 +1825,7 @@ impl OneTableApp {
 
         self.render_status_bar(ctx);
 
-        // Dense aligned Radmin-style member table
+        // Tabbed room panel: [在线成员（N）]  [聊天室]
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -1784,348 +1833,421 @@ impl OneTableApp {
                     .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| {
-                Self::render_section_header(ui, &format!("在线成员（{}）", all_members.len()));
-                ui.add_space(4.0);
-
-                // Fixed aligned column headers
-                egui::Frame::NONE
-                    .fill(egui::Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::symmetric(10, 2))
-                    .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), 16.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let muted = egui::Color32::from_rgb(113, 113, 122);
-                                ui.label(egui::RichText::new("成员").size(11.0).color(muted));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.add_sized(
-                                            [COL_LINK_W, 16.0],
-                                            egui::Label::new(
-                                                egui::RichText::new("连接方式").size(11.0).color(muted),
-                                            ),
-                                        );
-                                        ui.add_sized(
-                                            [COL_NAT_W, 16.0],
-                                            egui::Label::new(
-                                                egui::RichText::new("NAT").size(11.0).color(muted),
-                                            ),
-                                        );
-                                        ui.add_sized(
-                                            [COL_VIP_W, 16.0],
-                                            egui::Label::new(
-                                                egui::RichText::new("虚拟 IP").size(11.0).color(muted),
-                                            ),
-                                        );
-                                    },
-                                );
-                            },
-                        );
-                    });
-                ui.add_space(2.0);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("member_scroll")
-                    .max_height(210.0)
-                    .show(ui, |ui| {
-                    for (peer, is_me) in &all_members {
-                        let pid = &peer.identity.peer_id;
-                        let is_peer_host = pid == &host_id;
-                        let is_relay = relay_id.as_deref() == Some(pid.as_str());
-                        let vip = peer.identity.virtual_ip.as_deref().unwrap_or("—");
-                        let pstat = status_snapshot.get(pid);
-                        let last_test = speedtest_snapshot.get(pid);
-                        let is_alive =
-                            *is_me || pstat.map(|s| s.mode != LinkMode::Probing).unwrap_or(false);
-
-                        // NAT column (identical format for self and peers)
-                        let (nat_label, nat_color) = if *is_me {
-                            let label = if has_local_v6 {
-                                format!("{} · v6", local_nat.label_zh())
-                            } else {
-                                local_nat.label_zh().to_string()
-                            };
-                            let color = match (local_nat, has_local_v6) {
-                                (_, true) | (NatKind::Cone, false) => {
-                                    egui::Color32::from_rgb(15, 118, 110)
-                                }
-                                (NatKind::Symmetric, false) => {
-                                    egui::Color32::from_rgb(217, 119, 6)
-                                }
-                                (NatKind::Unknown, false) => egui::Color32::GRAY,
-                            };
-                            (label, color)
-                        } else {
-                            let (base, is_cone, is_sym) = match peer.network.nat_type.as_str() {
-                                "full_cone" | "cone" => ("锥形 NAT", true, false),
-                                "symmetric" => ("对称型 NAT", false, true),
-                                _ => ("未知", false, false),
-                            };
-                            let label = if peer.network.has_ipv6 {
-                                format!("{base} · v6")
-                            } else {
-                                base.to_string()
-                            };
-                            let color = if peer.network.has_ipv6 || is_cone {
-                                egui::Color32::from_rgb(15, 118, 110)
-                            } else if is_sym {
-                                egui::Color32::from_rgb(217, 119, 6)
-                            } else {
-                                egui::Color32::GRAY
-                            };
-                            (label, color)
-                        };
-
-                        // Connection mode + latency column (identical format for self and peers)
-                        let (link_label, link_color) = if *is_me {
-                            ("本机".to_string(), egui::Color32::from_rgb(82, 82, 91))
-                        } else if let Some(s) = pstat {
-                            match (&s.mode, s.rtt_ms) {
-                                (LinkMode::Direct { channel }, Some(ms)) => {
-                                    let color = if ms < 30 {
-                                        egui::Color32::from_rgb(22, 163, 74)
-                                    } else if ms < 80 {
-                                        egui::Color32::from_rgb(217, 119, 6)
-                                    } else {
-                                        egui::Color32::from_rgb(220, 38, 38)
-                                    };
-                                    (format!("{} {ms} ms", channel.label_zh()), color)
-                                }
-                                (LinkMode::Relay { .. }, Some(ms)) => (
-                                    format!("中继 {ms} ms"),
-                                    egui::Color32::from_rgb(15, 118, 110),
-                                ),
-                                (LinkMode::Relay { .. }, None) => (
-                                    "中继已连".to_string(),
-                                    egui::Color32::from_rgb(15, 118, 110),
-                                ),
-                                _ => (
-                                    "探测中…".to_string(),
-                                    egui::Color32::from_rgb(217, 119, 6),
-                                ),
-                            }
-                        } else {
-                            (
-                                "探测中…".to_string(),
-                                egui::Color32::from_rgb(217, 119, 6),
-                            )
-                        };
-
-                        let row_tip = Self::format_peer_tooltip(
-                            peer,
-                            *is_me,
-                            is_peer_host,
-                            local_nat,
-                            has_local_v6,
-                            pstat,
-                            last_test,
-                        );
-                        let dot_color = if is_alive {
-                            egui::Color32::from_rgb(22, 163, 74)
-                        } else {
-                            egui::Color32::from_rgb(217, 119, 6)
-                        };
-
-                        let row_resp = egui::Frame::NONE
-                            .fill(if *is_me {
-                                egui::Color32::from_rgb(242, 245, 248)
-                            } else {
-                                egui::Color32::from_rgb(247, 247, 248)
-                            })
-                            .corner_radius(egui::CornerRadius::same(3))
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(ui.available_width(), 22.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(7.0, 7.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(rect.center(), 3.5, dot_color);
-
-                                        ui.label(
-                                            egui::RichText::new(&peer.identity.display_name)
-                                                .strong()
-                                                .size(12.5),
-                                        );
-                                        if *is_me {
-                                            ui.label(
-                                                egui::RichText::new("我")
-                                                    .size(11.0)
-                                                    .color(egui::Color32::GRAY),
-                                            );
-                                        }
-                                        if is_peer_host {
-                                            ui.label(
-                                                egui::RichText::new("[房主]")
-                                                    .size(11.0)
-                                                    .color(egui::Color32::from_rgb(37, 99, 235)),
-                                            );
-                                        }
-                                        if is_relay {
-                                            ui.label(
-                                                egui::RichText::new(if relay_manual {
-                                                    "[中继·手动]"
-                                                } else {
-                                                    "[中继]"
-                                                })
-                                                .size(11.0)
-                                                .color(egui::Color32::from_rgb(15, 118, 110)),
-                                            );
-                                        }
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add_sized(
-                                                    [COL_LINK_W, 20.0],
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&link_label)
-                                                            .size(11.5)
-                                                            .monospace()
-                                                            .color(link_color),
-                                                    ),
-                                                );
-                                                ui.add_sized(
-                                                    [COL_NAT_W, 20.0],
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&nat_label)
-                                                            .size(11.5)
-                                                            .monospace()
-                                                            .color(nat_color),
-                                                    ),
-                                                );
-                                                ui.add_sized(
-                                                    [COL_VIP_W, 20.0],
-                                                    egui::Label::new(
-                                                        egui::RichText::new(vip)
-                                                            .size(11.5)
-                                                            .monospace()
-                                                            .color(egui::Color32::from_rgb(
-                                                                82, 82, 91,
-                                                            )),
-                                                    ),
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                            })
-                            .response
-                            .interact(egui::Sense::click())
-                            .on_hover_text(row_tip);
-
-                        if !*is_me {
-                            row_resp.context_menu(|ui| {
-                                if ui
-                                    .add_enabled(!testing, egui::Button::new("测试连接质量"))
-                                    .clicked()
-                                {
-                                    test_peer_id = Some(pid.clone());
-                                    ui.close_menu();
-                                }
-                                if !is_direct && is_host {
-                                    if is_relay && relay_manual {
-                                        if ui.button("取消手动中继").clicked() {
-                                            set_relay_cmd = Some(None);
-                                            ui.close_menu();
-                                        }
-                                    } else if ui.button("设为中继节点").clicked() {
-                                        set_relay_cmd = Some(Some(pid.clone()));
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                        }
-                        ui.add_space(4.0);
-                    }
-                });
-
-                ui.add_space(10.0);
-                Self::render_section_header(ui, "聊天室");
-                ui.add_space(4.0);
-
-                let chat_msgs: Vec<ChatMessage> = self
-                    .active_room
-                    .as_ref()
-                    .map(|r| r.chat_messages.clone())
-                    .unwrap_or_default();
-                let chat_h = (ui.available_height() - ROW_H - 10.0).max(90.0);
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(247, 247, 248))
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("chat_scroll")
-                            .stick_to_bottom(true)
-                            .max_height(chat_h)
-                            .min_scrolled_height(chat_h)
-                            .show(ui, |ui| {
-                                if chat_msgs.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("暂无消息，直接发送文字即可")
-                                            .size(11.5)
-                                            .color(egui::Color32::GRAY),
-                                    );
-                                } else {
-                                    for m in &chat_msgs {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&m.time)
-                                                    .size(10.5)
-                                                    .monospace()
-                                                    .color(egui::Color32::GRAY),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!("{}:", m.sender))
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(if m.is_me {
-                                                        egui::Color32::from_rgb(37, 99, 235)
-                                                    } else {
-                                                        egui::Color32::from_rgb(24, 24, 27)
-                                                    }),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(&m.text)
-                                                    .size(12.0)
-                                                    .color(egui::Color32::from_rgb(39, 39, 42)),
-                                            );
-                                        });
-                                    }
-                                }
-                            });
-                    });
-
-                ui.add_space(6.0);
-                let gap = ui.spacing().item_spacing.x;
-                let total_w = ui.available_width();
+                // Sleek tab strip
                 ui.allocate_ui_with_layout(
-                    egui::vec2(total_w, ROW_H),
+                    egui::vec2(ui.available_width(), 26.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        let input_w = (total_w - 56.0 - gap).max(80.0);
-                        let resp = Self::fixed_input(
-                            ui,
-                            &mut self.chat_input,
-                            input_w,
-                            "输入文字消息，回车发送…",
-                            false,
-                        );
-                        let enter_send =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if enter_send
-                            || ui.add_sized([56.0, ROW_H], egui::Button::new("发送")).clicked()
-                        {
-                            send_chat_clicked = true;
+                        let members_label = format!("在线成员（{}）", all_members.len());
+                        let m_active = self.room_tab == RoomTab::Members;
+                        let m_btn = egui::Button::new(
+                            egui::RichText::new(members_label)
+                                .size(12.0)
+                                .strong()
+                                .color(if m_active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(63, 63, 70)
+                                }),
+                        )
+                        .fill(if m_active {
+                            egui::Color32::from_rgb(37, 99, 235)
+                        } else {
+                            egui::Color32::from_rgb(244, 244, 245)
+                        })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::vec2(96.0, 26.0));
+                        if ui.add(m_btn).clicked() {
+                            self.room_tab = RoomTab::Members;
+                        }
+
+                        let chat_label = if self.unread_chat > 0 {
+                            format!("聊天室（{}）", self.unread_chat)
+                        } else {
+                            "聊天室".to_string()
+                        };
+                        let c_active = self.room_tab == RoomTab::Chat;
+                        let c_btn = egui::Button::new(
+                            egui::RichText::new(chat_label)
+                                .size(12.0)
+                                .strong()
+                                .color(if c_active {
+                                    egui::Color32::WHITE
+                                } else if self.unread_chat > 0 {
+                                    egui::Color32::from_rgb(22, 163, 74)
+                                } else {
+                                    egui::Color32::from_rgb(63, 63, 70)
+                                }),
+                        )
+                        .fill(if c_active {
+                            egui::Color32::from_rgb(37, 99, 235)
+                        } else {
+                            egui::Color32::from_rgb(244, 244, 245)
+                        })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::vec2(78.0, 26.0));
+                        if ui.add(c_btn).clicked() {
+                            self.room_tab = RoomTab::Chat;
+                            self.unread_chat = 0;
                         }
                     },
                 );
+                ui.add_space(8.0);
+
+                if self.room_tab == RoomTab::Members {
+                    // Fixed aligned column headers
+                    egui::Frame::NONE
+                        .fill(egui::Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin::symmetric(10, 2))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 16.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let muted = egui::Color32::from_rgb(113, 113, 122);
+                                    ui.label(egui::RichText::new("成员").size(11.0).color(muted));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.add_sized(
+                                                [COL_LINK_W, 16.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new("连接方式")
+                                                        .size(11.0)
+                                                        .color(muted),
+                                                ),
+                                            );
+                                            ui.add_sized(
+                                                [COL_NAT_W, 16.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new("NAT")
+                                                        .size(11.0)
+                                                        .color(muted),
+                                                ),
+                                            );
+                                            ui.add_sized(
+                                                [COL_VIP_W, 16.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new("虚拟 IP")
+                                                        .size(11.0)
+                                                        .color(muted),
+                                                ),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                    ui.add_space(2.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("member_scroll")
+                        .show(ui, |ui| {
+                            for (peer, is_me) in &all_members {
+                                let pid = &peer.identity.peer_id;
+                                let is_peer_host = pid == &host_id;
+                                let is_relay = relay_id.as_deref() == Some(pid.as_str());
+                                let vip = peer.identity.virtual_ip.as_deref().unwrap_or("—");
+                                let pstat = status_snapshot.get(pid);
+                                let last_test = speedtest_snapshot.get(pid);
+                                let is_alive = *is_me
+                                    || pstat
+                                        .map(|s| s.mode != LinkMode::Probing)
+                                        .unwrap_or(false);
+
+                                let (nat_label, nat_color) = if *is_me {
+                                    let label = if has_local_v6 {
+                                        format!("{} · v6", local_nat.label_zh())
+                                    } else {
+                                        local_nat.label_zh().to_string()
+                                    };
+                                    let color = match (local_nat, has_local_v6) {
+                                        (_, true) | (NatKind::Cone, false) => {
+                                            egui::Color32::from_rgb(15, 118, 110)
+                                        }
+                                        (NatKind::Symmetric, false) => {
+                                            egui::Color32::from_rgb(217, 119, 6)
+                                        }
+                                        (NatKind::Unknown, false) => egui::Color32::GRAY,
+                                    };
+                                    (label, color)
+                                } else {
+                                    let (base, is_cone, is_sym) =
+                                        match peer.network.nat_type.as_str() {
+                                            "full_cone" | "cone" => ("锥形 NAT", true, false),
+                                            "symmetric" => ("对称型 NAT", false, true),
+                                            _ => ("未知", false, false),
+                                        };
+                                    let label = if peer.network.has_ipv6 {
+                                        format!("{base} · v6")
+                                    } else {
+                                        base.to_string()
+                                    };
+                                    let color = if peer.network.has_ipv6 || is_cone {
+                                        egui::Color32::from_rgb(15, 118, 110)
+                                    } else if is_sym {
+                                        egui::Color32::from_rgb(217, 119, 6)
+                                    } else {
+                                        egui::Color32::GRAY
+                                    };
+                                    (label, color)
+                                };
+
+                                let (link_label, link_color) = if *is_me {
+                                    ("本机".to_string(), egui::Color32::from_rgb(82, 82, 91))
+                                } else if let Some(s) = pstat {
+                                    match (&s.mode, s.rtt_ms) {
+                                        (LinkMode::Direct { channel }, Some(ms)) => {
+                                            let color = if ms < 30 {
+                                                egui::Color32::from_rgb(22, 163, 74)
+                                            } else if ms < 80 {
+                                                egui::Color32::from_rgb(217, 119, 6)
+                                            } else {
+                                                egui::Color32::from_rgb(220, 38, 38)
+                                            };
+                                            (format!("{} {ms} ms", channel.label_zh()), color)
+                                        }
+                                        (LinkMode::Relay { .. }, Some(ms)) => (
+                                            format!("中继 {ms} ms"),
+                                            egui::Color32::from_rgb(15, 118, 110),
+                                        ),
+                                        (LinkMode::Relay { .. }, None) => (
+                                            "中继已连".to_string(),
+                                            egui::Color32::from_rgb(15, 118, 110),
+                                        ),
+                                        _ => (
+                                            "探测中…".to_string(),
+                                            egui::Color32::from_rgb(217, 119, 6),
+                                        ),
+                                    }
+                                } else {
+                                    (
+                                        "探测中…".to_string(),
+                                        egui::Color32::from_rgb(217, 119, 6),
+                                    )
+                                };
+
+                                let row_tip = Self::format_peer_tooltip(
+                                    peer,
+                                    *is_me,
+                                    is_peer_host,
+                                    local_nat,
+                                    has_local_v6,
+                                    pstat,
+                                    last_test,
+                                );
+                                let dot_color = if is_alive {
+                                    egui::Color32::from_rgb(22, 163, 74)
+                                } else {
+                                    egui::Color32::from_rgb(217, 119, 6)
+                                };
+
+                                let row_resp = egui::Frame::NONE
+                                    .fill(if *is_me {
+                                        egui::Color32::from_rgb(242, 245, 248)
+                                    } else {
+                                        egui::Color32::from_rgb(247, 247, 248)
+                                    })
+                                    .corner_radius(egui::CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(ui.available_width(), 22.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let (rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(7.0, 7.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter()
+                                                    .circle_filled(rect.center(), 3.5, dot_color);
+
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        &peer.identity.display_name,
+                                                    )
+                                                    .strong()
+                                                    .size(12.5),
+                                                );
+                                                if *is_me {
+                                                    ui.label(
+                                                        egui::RichText::new("我")
+                                                            .size(11.0)
+                                                            .color(egui::Color32::GRAY),
+                                                    );
+                                                }
+                                                if is_peer_host {
+                                                    ui.label(
+                                                        egui::RichText::new("[房主]")
+                                                            .size(11.0)
+                                                            .color(egui::Color32::from_rgb(
+                                                                37, 99, 235,
+                                                            )),
+                                                    );
+                                                }
+                                                if is_relay {
+                                                    ui.label(
+                                                        egui::RichText::new(if relay_manual {
+                                                            "[中继·手动]"
+                                                        } else {
+                                                            "[中继]"
+                                                        })
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(
+                                                            15, 118, 110,
+                                                        )),
+                                                    );
+                                                }
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add_sized(
+                                                            [COL_LINK_W, 20.0],
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&link_label)
+                                                                    .size(11.5)
+                                                                    .monospace()
+                                                                    .color(link_color),
+                                                            ),
+                                                        );
+                                                        ui.add_sized(
+                                                            [COL_NAT_W, 20.0],
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&nat_label)
+                                                                    .size(11.5)
+                                                                    .monospace()
+                                                                    .color(nat_color),
+                                                            ),
+                                                        );
+                                                        ui.add_sized(
+                                                            [COL_VIP_W, 20.0],
+                                                            egui::Label::new(
+                                                                egui::RichText::new(vip)
+                                                                    .size(11.5)
+                                                                    .monospace()
+                                                                    .color(
+                                                                        egui::Color32::from_rgb(
+                                                                            82, 82, 91,
+                                                                        ),
+                                                                    ),
+                                                            ),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_text(row_tip);
+
+                                if !*is_me {
+                                    row_resp.context_menu(|ui| {
+                                        if ui
+                                            .add_enabled(!testing, egui::Button::new("测试连接质量"))
+                                            .clicked()
+                                        {
+                                            test_peer_id = Some(pid.clone());
+                                            ui.close_menu();
+                                        }
+                                        if !is_direct && is_host {
+                                            if is_relay && relay_manual {
+                                                if ui.button("取消手动中继").clicked() {
+                                                    set_relay_cmd = Some(None);
+                                                    ui.close_menu();
+                                                }
+                                            } else if ui.button("设为中继节点").clicked() {
+                                                set_relay_cmd = Some(Some(pid.clone()));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                } else {
+                    let chat_msgs: Vec<ChatMessage> = self
+                        .active_room
+                        .as_ref()
+                        .map(|r| r.chat_messages.clone())
+                        .unwrap_or_default();
+                    let chat_h = (ui.available_height() - ROW_H - 10.0).max(120.0);
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(247, 247, 248))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("chat_scroll")
+                                .stick_to_bottom(true)
+                                .max_height(chat_h)
+                                .min_scrolled_height(chat_h)
+                                .show(ui, |ui| {
+                                    if chat_msgs.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("暂无消息，直接发送文字即可")
+                                                .size(11.5)
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                    } else {
+                                        for m in &chat_msgs {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&m.time)
+                                                        .size(10.5)
+                                                        .monospace()
+                                                        .color(egui::Color32::GRAY),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!("{}:", m.sender))
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(if m.is_me {
+                                                            egui::Color32::from_rgb(37, 99, 235)
+                                                        } else {
+                                                            egui::Color32::from_rgb(24, 24, 27)
+                                                        }),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&m.text)
+                                                        .size(12.0)
+                                                        .color(egui::Color32::from_rgb(39, 39, 42)),
+                                                );
+                                            });
+                                        }
+                                    }
+                                });
+                        });
+
+                    ui.add_space(6.0);
+                    let gap = ui.spacing().item_spacing.x;
+                    let total_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(total_w, ROW_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let input_w = (total_w - 56.0 - gap).max(80.0);
+                            let resp = Self::fixed_input(
+                                ui,
+                                &mut self.chat_input,
+                                input_w,
+                                "输入文字消息，回车发送…",
+                                false,
+                            );
+                            let enter_send =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter_send
+                                || ui.add_sized([56.0, ROW_H], egui::Button::new("发送")).clicked()
+                            {
+                                send_chat_clicked = true;
+                            }
+                        },
+                    );
+                }
             });
 
         if copy_clicked {
