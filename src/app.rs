@@ -520,12 +520,13 @@ impl OneTableApp {
                 SignalEvent::PeerCandidatesUpdated {
                     peer_id,
                     candidates,
+                    network,
                 } => {
                     if let Some(p2p) = &self.p2p {
                         let _ = p2p.cmd_tx.send(KernelCmd::UpdatePeer {
                             peer_id: peer_id.clone(),
                             candidates: candidates.clone(),
-                            allow_relay: true,
+                            allow_relay: network.as_ref().map(|n| n.allow_relay).unwrap_or(true),
                         });
                     }
                     if let Some(room) = &mut self.active_room {
@@ -535,6 +536,9 @@ impl OneTableApp {
                             .find(|p| p.identity.peer_id == peer_id)
                         {
                             p.candidates = candidates;
+                            if let Some(net) = network {
+                                p.network = net;
+                            }
                         }
                     }
                 }
@@ -625,8 +629,22 @@ impl OneTableApp {
                     loss_pct,
                     endpoint,
                     stats,
+                    peer_nat,
+                    peer_has_ipv6,
                 } => {
                     if let Some(room) = &mut self.active_room {
+                        if let (Some(nat), Some(has_v6)) = (peer_nat, peer_has_ipv6) {
+                            if let Some(p) = room
+                                .peers
+                                .iter_mut()
+                                .find(|p| p.identity.peer_id == peer_id)
+                            {
+                                if nat != NatKind::Unknown {
+                                    p.network.nat_type = nat.as_signal_str().to_string();
+                                }
+                                p.network.has_ipv6 = has_v6;
+                            }
+                        }
                         let was_alive = room
                             .peer_status
                             .get(&peer_id)

@@ -93,6 +93,22 @@ pub enum NatKind {
 }
 
 impl NatKind {
+    pub fn to_byte(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Cone => 1,
+            Self::Symmetric => 2,
+        }
+    }
+
+    pub fn from_byte(b: u8) -> Self {
+        match b {
+            1 => Self::Cone,
+            2 => Self::Symmetric,
+            _ => Self::Unknown,
+        }
+    }
+
     pub fn as_signal_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -124,6 +140,8 @@ pub enum KernelEvent {
         loss_pct: f32,
         endpoint: Option<String>,
         stats: TransferSnapshot,
+        peer_nat: Option<NatKind>,
+        peer_has_ipv6: Option<bool>,
     },
     NeedReconnectRefresh,
     SpeedtestDone(SpeedtestResult),
@@ -170,7 +188,6 @@ struct InboundUploadTrack {
 struct OutboundDownFlood {
     peer_id: String,
     ends_at: Instant,
-    seq: u32,
 }
 
 impl ActiveSpeedtest {
@@ -426,6 +443,7 @@ fn emit_peer_state(
     link: &mut PeerLink,
     now: Instant,
     route: &ActiveRoute,
+    peer_net: Option<(NatKind, bool)>,
     emit: &impl Fn(KernelEvent),
 ) {
     link.stats.maybe_roll(now);
@@ -441,6 +459,8 @@ fn emit_peer_state(
         loss_pct,
         endpoint,
         stats: link.stats.snapshot(),
+        peer_nat: peer_net.map(|x| x.0),
+        peer_has_ipv6: peer_net.map(|x| x.1),
     });
 }
 
@@ -488,6 +508,8 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
             let mut stun_results: Vec<(String, SocketAddr)> = Vec::new();
             let (mut local_candidates, _) =
                 gather_candidates_async(&sock_v4, sock_v6.as_ref(), &mut pending_stun, &emit).await;
+            let mut local_nat_cur = NatKind::Unknown;
+            let mut peer_net_info: HashMap<String, (NatKind, bool)> = HashMap::new();
 
             let mut peers: HashMap<String, PeerLink> = HashMap::new();
             let mut active_test: Option<ActiveSpeedtest> = None;
@@ -565,6 +587,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                         } else {
                                             NatKind::Cone
                                         };
+                                        local_nat_cur = local_nat;
                                         emit(KernelEvent::LocalCandidates {
                                             candidates: local_candidates.clone(),
                                             nat_kind: local_nat,
@@ -578,7 +601,10 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &sock_v4,
                                     sock_v6.as_ref(),
                                     &mut peers,
+                                    &mut peer_net_info,
                                     &self_peer_id,
+                                    local_nat_cur,
+                                    local_candidates.iter().any(|c| c.kind == "ipv6"),
                                     &mut active_test,
                                     &mut inbound_uploads,
                                     &mut outbound_down,
@@ -604,7 +630,10 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &sock_v4,
                                     sock_v6.as_ref(),
                                     &mut peers,
+                                    &mut peer_net_info,
                                     &self_peer_id,
+                                    local_nat_cur,
+                                    local_candidates.iter().any(|c| c.kind == "ipv6"),
                                     &mut active_test,
                                     &mut inbound_uploads,
                                     &mut outbound_down,
@@ -632,7 +661,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                             // Probe fast (500ms) while connecting, steady (1000ms) when stable.
                             if !is_probing && tick_count % 2 != 0 {
                                 if let Some(link) = peers.get_mut(pid) {
-                                    emit_peer_state(pid, link, now, &route, &emit);
+                                    emit_peer_state(pid, link, now, &route, peer_net_info.get(pid).copied(), &emit);
                                 }
                                 continue;
                             }
@@ -659,6 +688,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 (link.seq, link.candidates.clone())
                             };
 
+                            let has_v6_byte = u8::from(local_candidates.iter().any(|c| c.kind == "ipv6"));
                             let ping_bytes = Frame {
                                 kind: FrameKind::Ping,
                                 class: TrafficClass::Control,
@@ -666,7 +696,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 seq,
                                 src: self_peer_id.clone(),
                                 dst: pid.clone(),
-                                payload: Vec::new(),
+                                payload: vec![local_nat_cur.to_byte(), has_v6_byte],
                             }
                             .encode();
 
@@ -727,7 +757,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                             }
 
                             if let Some(link) = peers.get_mut(pid) {
-                                emit_peer_state(pid, link, now, &route, &emit);
+                                emit_peer_state(pid, link, now, &route, peer_net_info.get(pid).copied(), &emit);
                             }
                         }
                     }
@@ -978,7 +1008,10 @@ async fn handle_incoming_frame(
     sock_v4: &UdpSocket,
     sock_v6: Option<&Arc<UdpSocket>>,
     peers: &mut HashMap<String, PeerLink>,
+    peer_net_info: &mut HashMap<String, (NatKind, bool)>,
     self_peer_id: &str,
+    local_nat: NatKind,
+    local_has_v6: bool,
     active_test: &mut Option<ActiveSpeedtest>,
     inbound_uploads: &mut HashMap<String, InboundUploadTrack>,
     outbound_down: &mut Option<OutboundDownFlood>,
@@ -1009,7 +1042,10 @@ async fn handle_incoming_frame(
                 sock_v4,
                 sock_v6,
                 peers,
+                peer_net_info,
                 self_peer_id,
+                local_nat,
+                local_has_v6,
                 active_test,
                 inbound_uploads,
                 outbound_down,
@@ -1035,6 +1071,12 @@ async fn handle_incoming_frame(
 
     match frame.kind {
         FrameKind::Ping => {
+            if frame.payload.len() >= 2 {
+                peer_net_info.insert(
+                    frame.src.clone(),
+                    (NatKind::from_byte(frame.payload[0]), frame.payload[1] != 0),
+                );
+            }
             let pong = Frame {
                 kind: FrameKind::Pong,
                 class: TrafficClass::Control,
@@ -1042,7 +1084,7 @@ async fn handle_incoming_frame(
                 seq: frame.seq,
                 src: self_peer_id.to_string(),
                 dst: frame.src.clone(),
-                payload: Vec::new(),
+                payload: vec![local_nat.to_byte(), u8::from(local_has_v6)],
             }
             .encode();
 
@@ -1063,6 +1105,12 @@ async fn handle_incoming_frame(
             }
         }
         FrameKind::Pong => {
+            if frame.payload.len() >= 2 {
+                peer_net_info.insert(
+                    frame.src.clone(),
+                    (NatKind::from_byte(frame.payload[0]), frame.payload[1] != 0),
+                );
+            }
             let Some(link) = peers.get_mut(&frame.src) else {
                 return;
             };
@@ -1078,7 +1126,7 @@ async fn handle_incoming_frame(
 
             let route = select_route(peers, &frame.src, now);
             if let Some(l) = peers.get_mut(&frame.src) {
-                emit_peer_state(&frame.src, l, now, &route, emit);
+                emit_peer_state(&frame.src, l, now, &route, peer_net_info.get(&frame.src).copied(), emit);
             }
         }
         FrameKind::Data => {
@@ -1156,7 +1204,6 @@ async fn handle_incoming_frame(
                         *outbound_down = Some(OutboundDownFlood {
                             peer_id: frame.src,
                             ends_at: now + Duration::from_millis(SPEEDTEST_FLOOD_MS),
-                            seq: 0,
                         });
                     }
                     ST_OP_DOWN_DATA => {

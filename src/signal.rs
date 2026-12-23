@@ -76,6 +76,7 @@ pub enum SignalEvent {
     PeerCandidatesUpdated {
         peer_id: String,
         candidates: Vec<CandidateAddr>,
+        network: Option<NetworkHint>,
     },
     RelayChanged {
         relay_peer_id: Option<String>,
@@ -288,9 +289,13 @@ fn handle_server_json(val: serde_json::Value, emit: &impl Fn(SignalEvent)) {
                 val.get("peer_id").and_then(|v| v.as_str()),
                 serde_json::from_value::<Vec<CandidateAddr>>(val["candidates"].clone()),
             ) {
+                let network = val
+                    .get("network")
+                    .and_then(|v| serde_json::from_value::<NetworkHint>(v.clone()).ok());
                 emit(SignalEvent::PeerCandidatesUpdated {
                     peer_id: pid.to_string(),
                     candidates,
+                    network,
                 });
             }
         }
