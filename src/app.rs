@@ -119,6 +119,8 @@ pub struct OneTableApp {
     chat_input: String,
     ime_composing: bool,
     ime_just_committed: bool,
+    editing_room_pw: bool,
+    edit_room_pw_input: String,
     last_saved_pos: Option<[f32; 2]>,
     home_tab: HomeTab,
     room_tab: RoomTab,
@@ -165,6 +167,8 @@ impl OneTableApp {
             chat_input: String::new(),
             ime_composing: false,
             ime_just_committed: false,
+            editing_room_pw: false,
+            edit_room_pw_input: String::new(),
             last_saved_pos,
             home_tab: HomeTab::Server,
             room_tab: RoomTab::Members,
@@ -473,6 +477,9 @@ impl OneTableApp {
         }
         self.active_room = None;
         self.connecting = false;
+        self.chat_input.clear();
+        self.editing_room_pw = false;
+        self.edit_room_pw_input.clear();
         self.room_tab = RoomTab::Members;
         self.unread_chat = 0;
         self.page = Page::Home;
@@ -560,6 +567,9 @@ impl OneTableApp {
                     });
                     self.room_tab = RoomTab::Members;
                     self.unread_chat = 0;
+                    self.chat_input.clear();
+                    self.editing_room_pw = false;
+                    self.edit_room_pw_input.clear();
                     self.page = Page::InRoom;
                     Self::resize_viewport(ctx, ROOM_SIZE);
                 }
@@ -637,9 +647,27 @@ impl OneTableApp {
                     self.signal = None;
                     self.active_room = None;
                     self.connecting = false;
+                    self.chat_input.clear();
+                    self.editing_room_pw = false;
                     self.page = Page::Home;
                     self.set_status(reason, true);
                     Self::resize_viewport(ctx, HOME_SIZE);
+                }
+                SignalEvent::RoomPasswordUpdated { has_password } => {
+                    if let Some(room) = &mut self.active_room {
+                        room.summary.has_password = has_password;
+                        if !has_password {
+                            room.room_password = None;
+                        }
+                    }
+                    self.set_status(
+                        if has_password {
+                            "房间密码已更新"
+                        } else {
+                            "房间密码已清除"
+                        },
+                        false,
+                    );
                 }
                 SignalEvent::Error(msg) => {
                     self.connecting = false;
@@ -743,25 +771,6 @@ impl OneTableApp {
                             },
                         );
                         if alive && !was_alive {
-                            // Auto-sync recent chat history to newly connected / rejoined peer (P2P, zero server changes)
-                            if !room.chat_messages.is_empty() {
-                                let recent: Vec<ChatMessage> = room
-                                    .chat_messages
-                                    .iter()
-                                    .rev()
-                                    .take(40)
-                                    .rev()
-                                    .cloned()
-                                    .collect();
-                                if let Ok(json) = serde_json::to_string(&recent) {
-                                    if let Some(p2p) = &self.p2p {
-                                        let _ = p2p.cmd_tx.send(KernelCmd::SendChatSync {
-                                            peer_id: peer_id.clone(),
-                                            json,
-                                        });
-                                    }
-                                }
-                            }
                             let name = room
                                 .peers
                                 .iter()
@@ -820,41 +829,16 @@ impl OneTableApp {
                             .find(|p| p.identity.peer_id == from_peer_id)
                             .map(|p| p.identity.display_name.clone())
                             .unwrap_or_else(|| "成员".to_string());
-                        // Support both JSON ChatMessage (new) and plain UTF-8 text (legacy fallback)
                         let msg = serde_json::from_str::<ChatMessage>(&text)
                             .unwrap_or_else(|_| ChatMessage::new(from_peer_id, sender, text));
                         if !room.chat_messages.iter().any(|m| m.id == msg.id) {
                             room.chat_messages.push(msg);
-                            room.chat_messages.sort_by_key(|m| m.ts);
                             if room.chat_messages.len() > 200 {
                                 let drop_n = room.chat_messages.len() - 200;
                                 room.chat_messages.drain(0..drop_n);
                             }
                             if self.room_tab != RoomTab::Chat {
                                 self.unread_chat += 1;
-                            }
-                        }
-                    }
-                }
-                KernelEvent::ChatSyncReceived { json, .. } => {
-                    if let Ok(incoming) = serde_json::from_str::<Vec<ChatMessage>>(&json) {
-                        if let Some(room) = &mut self.active_room {
-                            let mut added = 0usize;
-                            for m in incoming {
-                                if !room.chat_messages.iter().any(|x| x.id == m.id) {
-                                    room.chat_messages.push(m);
-                                    added += 1;
-                                }
-                            }
-                            if added > 0 {
-                                room.chat_messages.sort_by_key(|m| m.ts);
-                                if room.chat_messages.len() > 200 {
-                                    let drop_n = room.chat_messages.len() - 200;
-                                    room.chat_messages.drain(0..drop_n);
-                                }
-                                if self.room_tab != RoomTab::Chat {
-                                    self.unread_chat += added;
-                                }
                             }
                         }
                     }
@@ -1732,6 +1716,10 @@ impl OneTableApp {
         let mut copy_direct_clicked = false;
         let mut add_direct_clicked = false;
         let mut set_relay_cmd: Option<Option<String>> = None;
+        let mut kick_peer_id: Option<String> = None;
+        let mut delete_msg_id: Option<String> = None;
+        let mut clear_chat_clicked = false;
+        let mut save_room_pw: Option<Option<String>> = None;
         let mut test_peer_id: Option<String> = None;
         let mut export_logs_clicked = false;
         let mut send_chat_clicked = false;
@@ -1806,6 +1794,41 @@ impl OneTableApp {
                                 .clicked()
                             {
                                 copy_clicked = true;
+                            }
+                            if is_host {
+                                ui.add_space(4.0);
+                                if self.editing_room_pw {
+                                    ui.add_sized(
+                                        [82.0, 22.0],
+                                        egui::TextEdit::singleline(&mut self.edit_room_pw_input)
+                                            .hint_text("留空去密码")
+                                            .vertical_align(egui::Align::Center),
+                                    );
+                                    if ui
+                                        .add_sized([38.0, 22.0], egui::Button::new("确定"))
+                                        .clicked()
+                                    {
+                                        let trimmed = self.edit_room_pw_input.trim().to_string();
+                                        save_room_pw = Some(if trimmed.is_empty() {
+                                            None
+                                        } else {
+                                            Some(trimmed)
+                                        });
+                                        self.editing_room_pw = false;
+                                    }
+                                    if ui
+                                        .add_sized([38.0, 22.0], egui::Button::new("取消"))
+                                        .clicked()
+                                    {
+                                        self.editing_room_pw = false;
+                                    }
+                                } else if ui
+                                    .add_sized([50.0, 22.0], egui::Button::new("改密码"))
+                                    .clicked()
+                                {
+                                    self.edit_room_pw_input = room_pw.clone().unwrap_or_default();
+                                    self.editing_room_pw = true;
+                                }
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -2013,6 +2036,14 @@ impl OneTableApp {
                                         self.config.chat_font_size =
                                             (self.config.chat_font_size - 1.0).max(12.0);
                                         self.config.save();
+                                    }
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .add_sized([40.0, 22.0], egui::Button::new("清屏"))
+                                        .on_hover_text("清空自己看到的聊天记录")
+                                        .clicked()
+                                    {
+                                        clear_chat_clicked = true;
                                     }
                                 },
                             );
@@ -2290,6 +2321,10 @@ impl OneTableApp {
                                                 set_relay_cmd = Some(Some(pid.clone()));
                                                 ui.close_menu();
                                             }
+                                            if ui.button("踢出房间").clicked() {
+                                                kick_peer_id = Some(pid.clone());
+                                                ui.close_menu();
+                                            }
                                         }
                                     });
                                 }
@@ -2350,8 +2385,15 @@ impl OneTableApp {
                                             ..Default::default()
                                         },
                                     );
-                                    ui.add(egui::Label::new(job).wrap())
-                                        .on_hover_text(format!("发送时间：{}", m.time));
+                                    let msg_resp = ui
+                                        .add(egui::Label::new(job).sense(egui::Sense::click()).wrap())
+                                        .on_hover_text(format!("发送时间：{}（右键可删除）", m.time));
+                                    msg_resp.context_menu(|ui| {
+                                        if ui.button("删除此条").clicked() {
+                                            delete_msg_id = Some(m.id.clone());
+                                            ui.close_menu();
+                                        }
+                                    });
                                     ui.add_space(3.0);
                                 }
                             }
@@ -2463,6 +2505,31 @@ impl OneTableApp {
         }
         if export_logs_clicked {
             self.extract_logs(ctx);
+        }
+        if clear_chat_clicked {
+            if let Some(room) = &mut self.active_room {
+                room.chat_messages.clear();
+            }
+            self.set_status("已清空本地聊天记录", false);
+        }
+        if let Some(mid) = delete_msg_id {
+            if let Some(room) = &mut self.active_room {
+                room.chat_messages.retain(|m| m.id != mid);
+            }
+        }
+        if let Some(new_pw) = save_room_pw {
+            if let Some(room) = &mut self.active_room {
+                room.room_password = new_pw.clone();
+                room.summary.has_password = new_pw.is_some();
+            }
+            if let Some(handle) = &self.signal {
+                let _ = handle.cmd_tx.send(SignalCmd::SetRoomPassword(new_pw));
+            }
+        }
+        if let Some(target) = kick_peer_id {
+            if let Some(handle) = &self.signal {
+                let _ = handle.cmd_tx.send(SignalCmd::KickMember(target));
+            }
         }
         if let Some(target) = set_relay_cmd {
             if let Some(handle) = &self.signal {

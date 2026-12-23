@@ -51,6 +51,8 @@ pub struct RoomSummary {
 pub enum SignalCmd {
     LeaveAndClose,
     SetManualRelay(Option<String>),
+    KickMember(String),
+    SetRoomPassword(Option<String>),
     UpdateCandidates {
         candidates: Vec<CandidateAddr>,
         nat_type: String,
@@ -83,6 +85,9 @@ pub enum SignalEvent {
         manual: bool,
     },
     Kicked(String),
+    RoomPasswordUpdated {
+        has_password: bool,
+    },
     Error(String),
     Disconnected(String),
 }
@@ -197,6 +202,20 @@ pub fn connect_and_enter(
                         let msg = serde_json::json!({
                             "type": "set_manual_relay",
                             "peer_id": peer_id,
+                        });
+                        let _ = socket.send(Message::Text(msg.to_string().into()));
+                    }
+                    SignalCmd::KickMember(peer_id) => {
+                        let msg = serde_json::json!({
+                            "type": "kick_member",
+                            "peer_id": peer_id,
+                        });
+                        let _ = socket.send(Message::Text(msg.to_string().into()));
+                    }
+                    SignalCmd::SetRoomPassword(password) => {
+                        let msg = serde_json::json!({
+                            "type": "set_room_password",
+                            "password": password,
                         });
                         let _ = socket.send(Message::Text(msg.to_string().into()));
                     }
@@ -317,6 +336,13 @@ fn handle_server_json(val: serde_json::Value, emit: &impl Fn(SignalEvent)) {
                 .unwrap_or("你已被移出房间")
                 .to_string();
             emit(SignalEvent::Kicked(reason));
+        }
+        "room_password_updated" => {
+            let has_password = val
+                .get("has_password")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            emit(SignalEvent::RoomPasswordUpdated { has_password });
         }
         "error" => {
             let msg = val
