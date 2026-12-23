@@ -5,10 +5,16 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SERVER_URL: &str = "http://121.36.250.174:8090";
 
+fn default_chat_font_size() -> f32 {
+    15.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalConfig {
     pub server_url: String,
     pub nickname: String,
+    #[serde(default = "default_chat_font_size")]
+    pub chat_font_size: f32,
 }
 
 impl Default for LocalConfig {
@@ -16,6 +22,7 @@ impl Default for LocalConfig {
         Self {
             server_url: DEFAULT_SERVER_URL.to_string(),
             nickname: "玩家".to_string(),
+            chat_font_size: default_chat_font_size(),
         }
     }
 }

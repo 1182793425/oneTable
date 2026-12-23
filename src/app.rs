@@ -1953,6 +1953,41 @@ impl OneTableApp {
                             self.room_tab = RoomTab::Chat;
                             self.unread_chat = 0;
                         }
+
+                        if self.room_tab == RoomTab::Chat {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized([26.0, 22.0], egui::Button::new("A+"))
+                                        .on_hover_text("增大聊天字体")
+                                        .clicked()
+                                    {
+                                        self.config.chat_font_size =
+                                            (self.config.chat_font_size + 1.0).min(24.0);
+                                        self.config.save();
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.0}",
+                                            self.config.chat_font_size
+                                        ))
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(egui::Color32::from_rgb(82, 82, 91)),
+                                    );
+                                    if ui
+                                        .add_sized([26.0, 22.0], egui::Button::new("A-"))
+                                        .on_hover_text("减小聊天字体")
+                                        .clicked()
+                                    {
+                                        self.config.chat_font_size =
+                                            (self.config.chat_font_size - 1.0).max(12.0);
+                                        self.config.save();
+                                    }
+                                },
+                            );
+                        }
                     },
                 );
                 ui.add_space(8.0);
@@ -2242,6 +2277,9 @@ impl OneTableApp {
                     let input_area_h = ROW_H + 8.0;
                     let scroll_h = (ui.available_height() - input_area_h).max(100.0);
 
+                    let msg_font = self.config.chat_font_size.clamp(12.0, 24.0);
+                    let time_font = (msg_font - 2.0).max(10.0);
+
                     // Top: flat, bubble-free plain text conversation stream
                     egui::ScrollArea::vertical()
                         .id_salt("chat_scroll")
@@ -2253,7 +2291,7 @@ impl OneTableApp {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new("暂无消息")
-                                        .size(11.5)
+                                        .size(msg_font)
                                         .color(egui::Color32::GRAY),
                                 );
                             } else {
@@ -2263,13 +2301,13 @@ impl OneTableApp {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         ui.label(
                                             egui::RichText::new(&m.time)
-                                                .size(11.0)
+                                                .size(time_font)
                                                 .monospace()
                                                 .color(egui::Color32::from_rgb(161, 161, 170)),
                                         );
                                         ui.label(
                                             egui::RichText::new(format!("{}：", m.sender))
-                                                .size(12.0)
+                                                .size(msg_font)
                                                 .strong()
                                                 .color(if is_self {
                                                     egui::Color32::from_rgb(37, 99, 235)
@@ -2279,11 +2317,11 @@ impl OneTableApp {
                                         );
                                         ui.label(
                                             egui::RichText::new(&m.text)
-                                                .size(12.0)
+                                                .size(msg_font)
                                                 .color(egui::Color32::from_rgb(39, 39, 42)),
                                         );
                                     });
-                                    ui.add_space(2.0);
+                                    ui.add_space(3.0);
                                 }
                             }
                         });
