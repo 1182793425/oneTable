@@ -36,8 +36,8 @@ use crate::{
 const UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
 const SPEEDTEST_MAGIC: &[u8; 4] = b"OTST";
 const SPEEDTEST_PROBES: u32 = 20;
-const SPEEDTEST_PAYLOAD_LEN: usize = 1200;
-const SPEEDTEST_FLOOD_MS: u64 = 750;
+const SPEEDTEST_PAYLOAD_LEN: usize = 1360;
+const SPEEDTEST_FLOOD_MS: u64 = 1000;
 const ST_OP_PING: u8 = 0;
 const ST_OP_PONG: u8 = 1;
 const ST_OP_UP_DATA: u8 = 2;
@@ -755,18 +755,15 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                             send_speedtest_pkt(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &dst_id, 0, payload, now).await;
                         }
 
-                        // 2. Pump outbound download flood requested by remote peer
+                        // 2. Pump outbound download flood requested by remote peer (unthrottled pre-encoded burst)
                         if let Some(ref mut flood) = outbound_down {
                             if now < flood.ends_at {
                                 let pid = flood.peer_id.clone();
-                                for _ in 0..8 {
-                                    flood.seq += 1;
-                                    let mut payload = vec![0u8; SPEEDTEST_PAYLOAD_LEN];
-                                    payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
-                                    payload[4..8].copy_from_slice(&flood.seq.to_be_bytes());
-                                    payload[8] = ST_OP_DOWN_DATA;
-                                    send_speedtest_pkt(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &pid, flood.seq as u64, payload, now).await;
-                                }
+                                let mut payload = vec![0u8; SPEEDTEST_PAYLOAD_LEN];
+                                payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
+                                payload[8] = ST_OP_DOWN_DATA;
+                                let route = select_route(&mut peers, &pid, now);
+                                send_flood_burst(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &pid, &route, payload, 128).await;
                             } else {
                                 outbound_down = None;
                             }
@@ -799,13 +796,11 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 }
                                 TestPhase::Upload => {
                                     if now.duration_since(st.phase_started_at) < Duration::from_millis(SPEEDTEST_FLOOD_MS) {
-                                        for i in 0..8u32 {
-                                            let mut payload = vec![0u8; SPEEDTEST_PAYLOAD_LEN];
-                                            payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
-                                            payload[4..8].copy_from_slice(&i.to_be_bytes());
-                                            payload[8] = ST_OP_UP_DATA;
-                                            send_speedtest_pkt(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &pid, i as u64, payload, now).await;
-                                        }
+                                        let mut payload = vec![0u8; SPEEDTEST_PAYLOAD_LEN];
+                                        payload[0..4].copy_from_slice(SPEEDTEST_MAGIC);
+                                        payload[8] = ST_OP_UP_DATA;
+                                        let route = select_route(&mut peers, &pid, now);
+                                        send_flood_burst(&sock_v4, sock_v6.as_ref(), &mut peers, &self_peer_id, &pid, &route, payload, 128).await;
                                     } else if st.up_mbps > 0.0
                                         || now.duration_since(st.phase_started_at) >= Duration::from_millis(SPEEDTEST_FLOOD_MS + 650)
                                     {
@@ -858,6 +853,72 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
     });
 
     KernelHandle { cmd_tx, evt_rx }
+}
+
+/// Sends a pre-encoded burst of UDP frames without per-packet heap allocation,
+/// allowing the speedtest to saturate real broadband and gigabit LAN links.
+#[allow(clippy::too_many_arguments)]
+async fn send_flood_burst(
+    sock_v4: &UdpSocket,
+    sock_v6: Option<&Arc<UdpSocket>>,
+    peers: &mut HashMap<String, PeerLink>,
+    self_peer_id: &str,
+    dst_peer_id: &str,
+    route: &ActiveRoute,
+    payload: Vec<u8>,
+    count: usize,
+) {
+    let now = Instant::now();
+    let frame = Frame {
+        kind: FrameKind::Data,
+        class: TrafficClass::Realtime,
+        flags: 0,
+        seq: 0,
+        src: self_peer_id.to_string(),
+        dst: dst_peer_id.to_string(),
+        payload,
+    }
+    .encode();
+
+    match route {
+        ActiveRoute::Direct { addr, .. } => {
+            let mut sent_bytes = 0usize;
+            for _ in 0..count {
+                if send_udp_dual(sock_v4, sock_v6, &frame, *addr).await {
+                    sent_bytes += frame.len();
+                } else {
+                    break;
+                }
+            }
+            if sent_bytes > 0 {
+                if let Some(l) = peers.get_mut(dst_peer_id) {
+                    l.stats.record_tx(sent_bytes);
+                }
+            }
+        }
+        ActiveRoute::Relay { via_peer_id } => {
+            if let Some((relay_addr, _, _)) =
+                peers.get(via_peer_id).and_then(|r| r.best_direct_path_readonly(now))
+            {
+                let env = Frame {
+                    kind: FrameKind::Relay,
+                    class: TrafficClass::Realtime,
+                    flags: 0,
+                    seq: 0,
+                    src: self_peer_id.to_string(),
+                    dst: dst_peer_id.to_string(),
+                    payload: frame,
+                }
+                .encode();
+                for _ in 0..count.min(32) {
+                    if !send_udp_dual(sock_v4, sock_v6, &env, relay_addr).await {
+                        break;
+                    }
+                }
+            }
+        }
+        ActiveRoute::Probing => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
