@@ -357,11 +357,12 @@ fn run_host_loop(
         System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
     };
 
-    // Enable 1ms Windows timer precision & elevate host capture/encode thread priority!
+    // Enable 1ms Windows timer precision, elevate capture/encode thread, and start physical mouse monitor!
     unsafe {
         let _ = timeBeginPeriod(1);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    input::ensure_local_mouse_monitor();
 
     let host_overlay: OverlayHandle = spawn_host_overlay();
     let mut capturer: Option<DxgiCapturer> = None;
@@ -700,14 +701,42 @@ fn run_host_loop(
             }
         }
 
-        // Poll local host mouse every loop tick so moving the host mouse immediately
-        // pauses incoming remote control for 3 seconds (even on a static screen).
-        input::poll_local_mouse_activity();
+        // First drain any already-finished GPU encoded packets immediately (overlapped pipeline!).
+        if let Ok(ready_pkts) = enc.drain_ready() {
+            if !ready_pkts.is_empty() {
+                let (fec_pct, min_parity) = adaptive_fec_params(loss_pct);
+                for pkt in ready_pkts {
+                    stat_enc_frames += 1;
+                    stat_bytes += pkt.data.len() as u64;
+                    if pkt.is_idr {
+                        need_idr = false;
+                    }
+                    let fid = frame_id;
+                    frame_id = frame_id.wrapping_add(1).max(1);
+                    let shards = packetize_frame_with_fec(
+                        fid,
+                        &pkt.data,
+                        pkt.is_idr,
+                        enc.params().codec,
+                        fec_pct,
+                        min_parity,
+                    );
+                    stat_pkts += shards.len() as u64;
+                    for v_pid in viewers.keys() {
+                        let _ = bulk_cmd_tx.send(KernelCmd::SendDataBatch {
+                            dst_peer_id: v_pid.clone(),
+                            class: TrafficClass::Stream,
+                            payloads: shards.clone(),
+                        });
+                    }
+                }
+            }
+        }
 
         let frame_interval = Duration::from_micros(1_000_000 / enc.params().fps.max(15) as u64);
-        // Do NOT sleep blindly before AcquireNextFrame: DWM's kernel VSync event already paces
-        // DXGI at the exact monitor refresh rate! Blocking up to 8ms catches every VSync with 0 misses.
-        let acquired = match cap.acquire_frame(8) {
+        // Tight 2ms DXGI wait overlaps cleanly with GPU encoding: locks 60/120Hz VSync with
+        // zero blocking stall and <=2ms flush latency on trailing frames!
+        let acquired = match cap.acquire_frame(2) {
             Ok(f) => f,
             Err(e) => {
                 logger::warn("remote", format!("抓屏异常：{e}"));
@@ -748,40 +777,8 @@ fn run_host_loop(
             if (frame.has_image_update && within_fps_budget) || need_idr {
                 tex_to_encode = Some(frame.texture);
             }
-        } else if need_idr || last_encode_at.elapsed() >= Duration::from_secs(1) {
-            // Static desktop drops automatically to 1 FPS keepalive (zero wasted bandwidth),
-            // and immediately ramps back to full 60/120 FPS the microsecond screen content moves!
+        } else if need_idr {
             tex_to_encode = cap.last_texture();
-        } else if let Ok(trailing) = enc.drain_ready() {
-            // Flush any trailing async MFT packet immediately so the last desktop frame is never stuck!
-            if !trailing.is_empty() {
-                let (fec_pct, min_parity) = adaptive_fec_params(loss_pct);
-                for pkt in trailing {
-                    stat_enc_frames += 1;
-                    stat_bytes += pkt.data.len() as u64;
-                    if pkt.is_idr {
-                        need_idr = false;
-                    }
-                    let fid = frame_id;
-                    frame_id = frame_id.wrapping_add(1).max(1);
-                    let shards = packetize_frame_with_fec(
-                        fid,
-                        &pkt.data,
-                        pkt.is_idr,
-                        enc.params().codec,
-                        fec_pct,
-                        min_parity,
-                    );
-                    stat_pkts += shards.len() as u64;
-                    for v_pid in viewers.keys() {
-                        let _ = bulk_cmd_tx.send(KernelCmd::SendDataBatch {
-                            dst_peer_id: v_pid.clone(),
-                            class: TrafficClass::Stream,
-                            payloads: shards.clone(),
-                        });
-                    }
-                }
-            }
         }
 
         if let Some(tex) = tex_to_encode {

@@ -478,19 +478,16 @@ mod win_enc {
                             .map_err(|e| format!("ProcessInput 失败：{e}"))?;
                     }
 
-                    // 3d. Block directly on the MFT's kernel event for THIS frame's HaveOutput
-                    //     (zero sleep(200us)->1ms quantization! Wakes the exact microsecond GPU finishes).
-                    for _ in 0..8 {
-                        let Ok(ev) = ev_gen.GetEvent(wait_flag) else {
-                            break;
-                        };
+                    // 3d. Non-blocking drain right after ProcessInput so GPU encoding runs 100%
+                    //     overlapped in parallel with the next DXGI AcquireNextFrame! Any packet
+                    //     finishing right after is flushed within <=2ms by `drain_ready()` in host loop.
+                    while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                         let t = ev.GetType().unwrap_or(0);
                         if t == METransformNeedInput.0 as u32 {
                             self.pending_need_input += 1;
                         } else if t == METransformHaveOutput.0 as u32 {
                             if let Some(pkt) = self.drain_one_output()? {
                                 packets.push(pkt);
-                                break;
                             }
                         }
                     }

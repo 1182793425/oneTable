@@ -1,5 +1,6 @@
 //! Windows input injection (`SendInput`) for remote mouse and keyboard control,
-//! with exact hardware scancode/VK handling and automatic 3-second local-mouse priority override.
+//! with exact hardware scancode/VK handling and a zero-false-positive `WH_MOUSE_LL`
+//! physical-mouse override detector (3-second host mouse priority).
 
 use super::proto::RemoteInputEvent;
 
@@ -7,14 +8,16 @@ use super::proto::RemoteInputEvent;
 mod win_input {
     use std::{
         sync::{
-            atomic::{AtomicI64, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
             OnceLock,
         },
+        thread,
         time::Instant,
     };
 
     use windows::Win32::{
-        Foundation::POINT,
+        Foundation::{LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -24,69 +27,78 @@ mod win_input {
                 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
                 VIRTUAL_KEY,
             },
-            WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
+            WindowsAndMessaging::{
+                CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW,
+                TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL,
+                WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+            },
         },
     };
 
     use super::RemoteInputEvent;
 
     const LOCAL_MOUSE_OVERRIDE_MS: u64 = 3000;
+    /// Signature tag placed in `dwExtraInfo` on all remotely-injected inputs so `WH_MOUSE_LL`
+    /// distinguishes our own `SendInput` from real physical host mouse events with 100% accuracy!
+    const OT_INJECT_MAGIC: usize = 0x4F54_494E;
+    const LLMHF_INJECTED: u32 = 0x0000_0001;
 
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    /// Packed `(x << 32) | (y & 0xffff_ffff)` of the last cursor pos we injected remotely.
-    static LAST_INJECTED_XY: AtomicI64 = AtomicI64::new(i64::MIN);
-    /// Packed `(x << 32) | (y & 0xffff_ffff)` of the last cursor pos observed by `GetCursorPos`.
-    static LAST_OBSERVED_XY: AtomicI64 = AtomicI64::new(i64::MIN);
-    /// Monotonic ms timestamp until which all remote control input is blocked (local mouse priority).
+    /// Monotonic ms timestamp until which all remote control input is blocked (host physical mouse priority).
     static OVERRIDE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 
     #[inline]
     fn now_ms() -> u64 {
         EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
     }
 
-    #[inline]
-    fn pack_xy(x: i32, y: i32) -> i64 {
-        ((x as i64) << 32) | ((y as u32) as i64)
-    }
-
-    #[inline]
-    fn unpack_xy(v: i64) -> (i32, i32) {
-        ((v >> 32) as i32, (v as u32) as i32)
-    }
-
-    /// Detects physical local mouse movement on the host. If the host user moves their mouse,
-    /// immediately blocks all incoming remote control input until the local mouse stays still for 3s.
-    pub fn poll_local_mouse_activity() {
-        let mut pt = POINT::default();
-        unsafe {
-            if GetCursorPos(&mut pt).is_err() {
-                return;
+    unsafe extern "system" fn ll_mouse_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            if matches!(
+                msg,
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL
+            ) {
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                // ONLY real physical mouse hardware events (NOT injected by SendInput / oneTable)
+                // trigger the 3-second local priority override -> ZERO self-lockout / recursion!
+                let is_injected =
+                    (ms.flags & LLMHF_INJECTED) != 0 || ms.dwExtraInfo == OT_INJECT_MAGIC;
+                if !is_injected {
+                    OVERRIDE_UNTIL_MS.store(now_ms() + LOCAL_MOUSE_OVERRIDE_MS, Ordering::Relaxed);
+                }
             }
         }
-        let cur = pack_xy(pt.x, pt.y);
-        let prev_obs = LAST_OBSERVED_XY.swap(cur, Ordering::Relaxed);
-        if prev_obs == i64::MIN {
+        CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+    }
+
+    /// Starts the lightweight background `WH_MOUSE_LL` monitor once per process when hosting.
+    pub fn ensure_local_mouse_monitor() {
+        if HOOK_STARTED.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (ox, oy) = unpack_xy(prev_obs);
-        let moved_from_obs = (pt.x - ox).abs().max((pt.y - oy).abs());
-        if moved_from_obs < 6 {
-            return;
-        }
-
-        let inj = LAST_INJECTED_XY.load(Ordering::Relaxed);
-        let from_injected = if inj == i64::MIN {
-            i32::MAX
-        } else {
-            let (ix, iy) = unpack_xy(inj);
-            (pt.x - ix).abs().max((pt.y - iy).abs())
-        };
-
-        // Cursor moved significantly away from our last remotely-injected position -> host touched mouse!
-        if from_injected >= 12 {
-            OVERRIDE_UNTIL_MS.store(now_ms() + LOCAL_MOUSE_OVERRIDE_MS, Ordering::Relaxed);
-        }
+        thread::spawn(|| unsafe {
+            let Ok(hinst) = GetModuleHandleW(None) else {
+                HOOK_STARTED.store(false, Ordering::SeqCst);
+                return;
+            };
+            let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hinst, 0) else {
+                HOOK_STARTED.store(false, Ordering::SeqCst);
+                return;
+            };
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = UnhookWindowsHookEx(hook);
+            HOOK_STARTED.store(false, Ordering::SeqCst);
+        });
     }
 
     #[inline]
@@ -95,26 +107,14 @@ mod win_input {
     }
 
     pub fn inject_input(ev: &RemoteInputEvent) {
-        poll_local_mouse_activity();
         if is_local_mouse_overriding() {
             return;
         }
 
         let input = match *ev {
             RemoteInputEvent::MouseMoveAbs { x_norm, y_norm } => {
-                let nx = x_norm.clamp(0.0, 1.0);
-                let ny = y_norm.clamp(0.0, 1.0);
-                unsafe {
-                    let sw = GetSystemMetrics(SM_CXSCREEN).max(1) as f32;
-                    let sh = GetSystemMetrics(SM_CYSCREEN).max(1) as f32;
-                    let px = (nx * (sw - 1.0)).round() as i32;
-                    let py = (ny * (sh - 1.0)).round() as i32;
-                    let packed = pack_xy(px, py);
-                    LAST_INJECTED_XY.store(packed, Ordering::Relaxed);
-                    LAST_OBSERVED_XY.store(packed, Ordering::Relaxed);
-                }
-                let dx = (nx * 65535.0).round() as i32;
-                let dy = (ny * 65535.0).round() as i32;
+                let dx = (x_norm.clamp(0.0, 1.0) * 65535.0).round() as i32;
+                let dy = (y_norm.clamp(0.0, 1.0) * 65535.0).round() as i32;
                 INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
@@ -124,7 +124,7 @@ mod win_input {
                             mouseData: 0,
                             dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: OT_INJECT_MAGIC,
                         },
                     },
                 }
@@ -148,7 +148,7 @@ mod win_input {
                             mouseData: 0,
                             dwFlags: flags,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: OT_INJECT_MAGIC,
                         },
                     },
                 }
@@ -170,7 +170,7 @@ mod win_input {
                             mouseData: data,
                             dwFlags: flags,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: OT_INJECT_MAGIC,
                         },
                     },
                 }
@@ -181,9 +181,6 @@ mod win_input {
                 extended,
                 down,
             } => {
-                // Special Windows system/toggle keys (Win, Pause, PrintScreen, NumLock) are much
-                // more reliable via Virtual-Key injection; regular keys use hardware scancode so
-                // IME / keyboard layout mismatches never happen!
                 let use_vk = scan == 0 || matches!(vk, 0x13 | 0x2C | 0x5B | 0x5C | 0x90);
                 let mut flags = if use_vk {
                     Default::default()
@@ -208,7 +205,7 @@ mod win_input {
                             wScan: if use_vk { 0 } else { scan },
                             dwFlags: flags,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: OT_INJECT_MAGIC,
                         },
                     },
                 }
@@ -222,10 +219,10 @@ mod win_input {
 }
 
 #[cfg(windows)]
-pub use win_input::{inject_input, poll_local_mouse_activity};
+pub use win_input::{ensure_local_mouse_monitor, inject_input};
 
 #[cfg(not(windows))]
 pub fn inject_input(_ev: &RemoteInputEvent) {}
 
 #[cfg(not(windows))]
-pub fn poll_local_mouse_activity() {}
+pub fn ensure_local_mouse_monitor() {}

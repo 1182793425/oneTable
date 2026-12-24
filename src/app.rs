@@ -39,7 +39,7 @@ const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [380.0, 310.0];
-const SETTINGS_SIZE: [f32; 2] = [380.0, 465.0];
+const SETTINGS_SIZE: [f32; 2] = [380.0, 535.0];
 const ROOM_SIZE: [f32; 2] = [720.0, 580.0];
 const COL_VIP_W: f32 = 76.0;
 const COL_VOICE_W: f32 = 52.0;
@@ -2891,10 +2891,12 @@ impl OneTableApp {
                             (self.voice_settings.mic_volume * 100.0).round() as u32;
                         if ui
                             .add(
-                                egui::Slider::new(&mut mic_pct, 0..=200)
-                                    .suffix("%")
-                                    .max_decimals(0),
+                                egui::DragValue::new(&mut mic_pct)
+                                    .range(0..=200)
+                                    .speed(1)
+                                    .suffix("%"),
                             )
+                            .on_hover_text("左右拖动调节，单击可直接输入数字 (0%~200%)")
                             .changed()
                         {
                             self.voice_settings.mic_volume = (mic_pct as f32) / 100.0;
@@ -2906,10 +2908,12 @@ impl OneTableApp {
                             (self.voice_settings.master_volume * 100.0).round() as u32;
                         if ui
                             .add(
-                                egui::Slider::new(&mut out_pct, 0..=200)
-                                    .suffix("%")
-                                    .max_decimals(0),
+                                egui::DragValue::new(&mut out_pct)
+                                    .range(0..=200)
+                                    .speed(1)
+                                    .suffix("%"),
                             )
+                            .on_hover_text("左右拖动调节，单击可直接输入数字 (0%~200%)")
                             .changed()
                         {
                             self.voice_settings.master_volume = (out_pct as f32) / 100.0;
@@ -3659,14 +3663,15 @@ impl OneTableApp {
                                             .unwrap_or(1.0);
                                         let mut pct = (cur_vol * 100.0).round() as u32;
                                         ui.horizontal(|ui| {
-                                            ui.spacing_mut().slider_width = 96.0;
                                             ui.label(egui::RichText::new("音量").size(11.5));
                                             if ui
                                                 .add(
-                                                    egui::Slider::new(&mut pct, 0..=200)
-                                                        .show_value(false),
+                                                    egui::DragValue::new(&mut pct)
+                                                        .range(0..=200)
+                                                        .speed(1)
+                                                        .suffix("%"),
                                                 )
-                                                .on_hover_text(format!("{pct}%"))
+                                                .on_hover_text("左右拖动调节，单击可直接输入数字 (0%~200%)")
                                                 .changed()
                                             {
                                                 let nv = (pct as f32) / 100.0;
@@ -4216,6 +4221,49 @@ impl OneTableApp {
                                                 },
                                                 false,
                                             );
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    });
+
+                ui.add_space(12.0);
+
+                // Card 5: Open-source GitHub links
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 10))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("开源项目")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(24, 24, 27)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("github.com/1182793425/oneTable")
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(113, 113, 122)),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_sized([82.0, ROW_H], egui::Button::new("GitHub ↗"))
+                                            .on_hover_text("在浏览器打开 oneTable GitHub 仓库")
+                                            .clicked()
+                                        {
+                                            ctx.open_url(egui::OpenUrl::new_tab(
+                                                "https://github.com/1182793425/oneTable",
+                                            ));
                                         }
                                     },
                                 );
