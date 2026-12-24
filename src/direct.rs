@@ -6,6 +6,8 @@ use crate::kernel::CandidateAddr;
 pub struct DirectInvite {
     pub peer_id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub public_key: String,
     pub candidates: Vec<CandidateAddr>,
 }
 

@@ -14,8 +14,8 @@ use crate::{
     direct::{self, DirectInvite},
     instance::SingleInstanceGuard,
     kernel::{
-        self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind,
-        SpeedtestResult, TrafficClass, TransferSnapshot,
+        self, crypto::LocalIdentityKey, ChannelKind, KernelCmd, KernelEvent, KernelHandle,
+        LinkMode, NatKind, SpeedtestResult, TrafficClass, TransferSnapshot,
     },
     logger,
     notify::{NotificationCenter, NotifyKind},
@@ -37,8 +37,8 @@ const ROW_H: f32 = 28.0;
 const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
-const HOME_SIZE: [f32; 2] = [380.0, 290.0];
-const SETTINGS_SIZE: [f32; 2] = [380.0, 420.0];
+const HOME_SIZE: [f32; 2] = [380.0, 310.0];
+const SETTINGS_SIZE: [f32; 2] = [380.0, 465.0];
 const ROOM_SIZE: [f32; 2] = [660.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
 const COL_REMOTE_W: f32 = 52.0;
@@ -128,11 +128,14 @@ pub struct OneTableApp {
 
     nickname: String,
     server_url: String,
+    server_access_key: String,
 
     // Online room form
     room_name: String,
     room_password: String,
+    room_hidden: bool,
     join_room_id: String,
+    pending_local_key: Option<LocalIdentityKey>,
 
     // Direct mode (no server)
     direct_link_input: String,
@@ -215,11 +218,14 @@ impl OneTableApp {
         Self {
             nickname: config.nickname.clone(),
             server_url: config.server_url.clone(),
+            server_access_key: config.server_access_key.clone(),
             config,
             page: Page::Home,
             room_name: String::new(),
-            room_password: String::new(),
+            room_password: Self::gen_random_room_password(),
+            room_hidden: false,
             join_room_id: String::new(),
+            pending_local_key: None,
             direct_link_input: String::new(),
             chat_input: String::new(),
             ime_composing: false,
@@ -524,6 +530,24 @@ impl OneTableApp {
         self.status_text = s;
     }
 
+    fn gen_random_room_password() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let mixed = nanos
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        const CHARS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        let mut out = String::with_capacity(6);
+        let mut v = mixed;
+        for _ in 0..6 {
+            out.push(CHARS[(v & 31) as usize] as char);
+            v >>= 5;
+        }
+        out
+    }
+
     fn save_nickname(&mut self) -> Option<String> {
         let nick = self.nickname.trim().to_string();
         if nick.is_empty() {
@@ -617,6 +641,7 @@ impl OneTableApp {
             StartAction::CreateRoom {
                 name: final_name,
                 password: pw,
+                hidden: self.room_hidden,
             }
         } else {
             let rid = self.join_room_id.trim();
@@ -634,12 +659,18 @@ impl OneTableApp {
             let _ = prev.cmd_tx.send(SignalCmd::LeaveAndClose);
         }
 
+        let local_key = LocalIdentityKey::generate();
+        let pub_hex = local_key.public_key_str().to_string();
+        self.pending_local_key = Some(local_key);
+
         self.connecting = true;
         logger::info("signal", format!("开始连接信令服务器：{}", self.config.server_url));
         self.set_status("正在连接信令服务器…", false);
         self.signal = Some(signal::connect_and_enter(
             self.config.server_url.clone(),
+            self.config.server_access_key.clone(),
             nick,
+            pub_hex,
             action,
             ctx.clone(),
         ));
@@ -677,10 +708,18 @@ impl OneTableApp {
             .unwrap_or_default()
             .as_nanos();
         let my_id = format!("d-{:x}", nanos & 0xffff_ffff_ffff);
-        let p2p_handle = kernel::start_kernel(my_id.clone(), ctx.clone());
+        let local_key = LocalIdentityKey::generate();
+        let my_pub_key = local_key.public_key_str().to_string();
+        let p2p_handle = kernel::start_kernel(my_id.clone(), local_key, ctx.clone());
 
         let mut peers = Vec::new();
         if let Some(inv) = remote_invite {
+            if !inv.public_key.is_empty() {
+                p2p_handle.cmd(KernelCmd::SetPeerPublicKey {
+                    peer_id: inv.peer_id.clone(),
+                    public_key: inv.public_key.clone(),
+                });
+            }
             p2p_handle.cmd(KernelCmd::UpdatePeer {
                 peer_id: inv.peer_id.clone(),
                 candidates: inv.candidates.clone(),
@@ -690,7 +729,7 @@ impl OneTableApp {
                 identity: PeerIdentity {
                     peer_id: inv.peer_id,
                     display_name: inv.display_name,
-                    public_key: String::new(),
+                    public_key: inv.public_key,
                     virtual_ip: Some("10.88.0.2".to_string()),
                 },
                 candidates: inv.candidates,
@@ -707,7 +746,7 @@ impl OneTableApp {
             identity: PeerIdentity {
                 peer_id: my_id.clone(),
                 display_name: nick.clone(),
-                public_key: String::new(),
+                public_key: my_pub_key,
                 virtual_ip: Some(my_vip.to_string()),
             },
             candidates: Vec::new(),
@@ -1019,9 +1058,22 @@ impl OneTableApp {
                     if let Some(old_p2p) = self.p2p.take() {
                         old_p2p.cmd(KernelCmd::Stop);
                     }
-                    let p2p_handle =
-                        kernel::start_kernel(self_peer.identity.peer_id.clone(), ctx.clone());
+                    let local_key = self
+                        .pending_local_key
+                        .take()
+                        .unwrap_or_else(LocalIdentityKey::generate);
+                    let p2p_handle = kernel::start_kernel(
+                        self_peer.identity.peer_id.clone(),
+                        local_key,
+                        ctx.clone(),
+                    );
                     for p in &peers {
+                        if !p.identity.public_key.is_empty() {
+                            p2p_handle.cmd(KernelCmd::SetPeerPublicKey {
+                                peer_id: p.identity.peer_id.clone(),
+                                public_key: p.identity.public_key.clone(),
+                            });
+                        }
                         if !p.candidates.is_empty() {
                             p2p_handle.cmd(KernelCmd::UpdatePeer {
                                 peer_id: p.identity.peer_id.clone(),
@@ -1063,6 +1115,12 @@ impl OneTableApp {
                 }
                 SignalEvent::PeerJoined(peer) => {
                     if let Some(p2p) = &self.p2p {
+                        if !peer.identity.public_key.is_empty() {
+                            p2p.cmd(KernelCmd::SetPeerPublicKey {
+                                peer_id: peer.identity.peer_id.clone(),
+                                public_key: peer.identity.public_key.clone(),
+                            });
+                        }
                         if !peer.candidates.is_empty() {
                             p2p.cmd(KernelCmd::UpdatePeer {
                                 peer_id: peer.identity.peer_id.clone(),
@@ -1235,6 +1293,7 @@ impl OneTableApp {
                             let inv = DirectInvite {
                                 peer_id: room.self_peer.identity.peer_id.clone(),
                                 display_name: room.self_peer.identity.display_name.clone(),
+                                public_key: room.self_peer.identity.public_key.clone(),
                                 candidates: cands,
                             };
                             room.my_direct_link = direct::encode_link(&inv);
@@ -1546,6 +1605,7 @@ impl OneTableApp {
         self.set_status("正在刷新房间大厅…", false);
         self.lobby_rx = Some(signal::fetch_rooms(
             self.config.server_url.clone(),
+            self.config.server_access_key.clone(),
             ctx.clone(),
         ));
     }
@@ -1630,6 +1690,7 @@ impl OneTableApp {
                         {
                             if self.page == Page::Settings {
                                 self.server_url = self.config.server_url.clone();
+                                self.server_access_key = self.config.server_access_key.clone();
                             }
                             self.connecting = false;
                             self.page = Page::Home;
@@ -1640,6 +1701,7 @@ impl OneTableApp {
                             && ui.add_sized([46.0, 22.0], egui::Button::new("设置")).clicked()
                         {
                             self.server_url = self.config.server_url.clone();
+                            self.server_access_key = self.config.server_access_key.clone();
                             self.page = Page::Settings;
                             Self::resize_viewport(ctx, SETTINGS_SIZE);
                         }
@@ -2130,13 +2192,30 @@ impl OneTableApp {
                     |ui| {
                         Self::fixed_label(ui, "密码", LABEL_W);
                         let input_w = (total_w - LABEL_W - gap).max(80.0);
-                        let resp =
-                            Self::fixed_input(ui, &mut self.room_password, input_w, "可选", true);
+                        let resp = Self::fixed_input(
+                            ui,
+                            &mut self.room_password,
+                            input_w,
+                            if is_host { "默认已随机生成，可修改或留空" } else { "输入房间密码" },
+                            !is_host,
+                        );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             submit = true;
                         }
                     },
                 );
+
+                if is_host {
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(total_w, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(LABEL_W + gap);
+                            ui.checkbox(&mut self.room_hidden, "隐藏房间（不在大厅显示，仅链接可入）");
+                        },
+                    );
+                }
 
                 ui.add_space(16.0);
                 ui.allocate_ui_with_layout(
@@ -3084,7 +3163,7 @@ impl OneTableApp {
                                                     );
                                                     let p = ui.painter();
                                                     let teal = egui::Color32::from_rgb(15, 118, 110);
-                                                    let stroke = egui::Stroke::new(1.5, teal);
+                                                    let stroke = egui::Stroke::new(1.5_f32, teal);
                                                     let c = r.center();
                                                     p.circle_filled(
                                                         egui::pos2(r.left() + 2.5, c.y),
@@ -3540,6 +3619,20 @@ impl OneTableApp {
                                 );
                             },
                         );
+                        ui.add_space(6.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                Self::fixed_input(
+                                    ui,
+                                    &mut self.server_access_key,
+                                    inner_w,
+                                    "访问口令（可选，对应服务端 SIGNALBOX_ACCESS_KEY）",
+                                    true,
+                                );
+                            },
+                        );
                         ui.add_space(8.0);
                         let half_w = ((inner_w - gap) * 0.5).max(80.0);
                         ui.allocate_ui_with_layout(
@@ -3556,6 +3649,8 @@ impl OneTableApp {
                                     } else {
                                         self.server_url = trimmed.clone();
                                         self.config.server_url = trimmed;
+                                        self.config.server_access_key =
+                                            self.server_access_key.trim().to_string();
                                         self.config.save();
                                         self.set_status("已保存设置", false);
                                         self.page = Page::Home;
@@ -3566,6 +3661,7 @@ impl OneTableApp {
                                     .clicked()
                                 {
                                     self.server_url = crate::config::DEFAULT_SERVER_URL.to_string();
+                                    self.server_access_key.clear();
                                 }
                             },
                         );

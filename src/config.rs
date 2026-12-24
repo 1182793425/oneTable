@@ -12,6 +12,8 @@ fn default_chat_font_size() -> f32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalConfig {
     pub server_url: String,
+    #[serde(default)]
+    pub server_access_key: String,
     pub nickname: String,
     #[serde(default = "default_chat_font_size")]
     pub chat_font_size: f32,
@@ -27,6 +29,7 @@ impl Default for LocalConfig {
     fn default() -> Self {
         Self {
             server_url: DEFAULT_SERVER_URL.to_string(),
+            server_access_key: String::new(),
             nickname: "玩家".to_string(),
             chat_font_size: default_chat_font_size(),
             chat_dnd: false,

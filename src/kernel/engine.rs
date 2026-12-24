@@ -26,6 +26,7 @@ use tokio::{
 
 use crate::{
     kernel::{
+        crypto::{LocalIdentityKey, PeerCipher, FLAG_ENCRYPTED},
         frame::{Frame, FrameKind, TrafficClass},
         multipath::{
             chunk_payload, select_multipath_routes, MultipathReassembler, CHUNK_PAYLOAD_MAX,
@@ -82,6 +83,11 @@ pub enum KernelCmd {
         peer_id: String,
         candidates: Vec<CandidateAddr>,
         allow_relay: bool,
+    },
+    /// Registers a peer's 64-char hex X25519 public key to establish ChaCha20-Poly1305 E2EE.
+    SetPeerPublicKey {
+        peer_id: String,
+        public_key: String,
     },
     RemovePeer(String),
     RefreshCandidates,
@@ -547,7 +553,11 @@ fn emit_peer_state(
     });
 }
 
-pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> KernelHandle {
+pub fn start_kernel(
+    self_peer_id: String,
+    local_key: LocalIdentityKey,
+    egui_ctx: eframe::egui::Context,
+) -> KernelHandle {
     let (rt_cmd_tx, mut rt_cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
     let (bulk_cmd_tx, mut bulk_cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<KernelEvent>();
@@ -623,6 +633,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
             let mut peer_net_info: HashMap<String, (NatKind, bool, bool, bool)> = HashMap::new();
 
             let mut peers: HashMap<String, PeerLink> = HashMap::new();
+            let mut peer_ciphers: HashMap<String, PeerCipher> = HashMap::new();
             let mut active_test: Option<ActiveSpeedtest> = None;
             let mut inbound_uploads: HashMap<String, InboundUploadTrack> = HashMap::new();
             let mut outbound_down: Option<OutboundDownFlood> = None;
@@ -667,8 +678,21 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 }
                                 logger::info("kernel", format!("更新成员 {peer_id} 候选（{} 个）", entry.candidates.len()));
                             }
+                            KernelCmd::SetPeerPublicKey {
+                                peer_id,
+                                public_key,
+                            } => {
+                                if let Some(cipher) = local_key.derive_peer_cipher(&public_key) {
+                                    peer_ciphers.insert(peer_id.clone(), cipher);
+                                    logger::info(
+                                        "kernel",
+                                        format!("已与 {peer_id} 建立 X25519 + ChaCha20-Poly1305 端到端加密通道"),
+                                    );
+                                }
+                            }
                             KernelCmd::RemovePeer(pid) => {
                                 peers.remove(&pid);
+                                peer_ciphers.remove(&pid);
                                 peer_net_info.remove(&pid);
                             }
                             KernelCmd::RefreshCandidates => {
@@ -698,6 +722,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &sock_v4,
                                     sock_v6.as_ref(),
                                     &mut peers,
+                                    &peer_ciphers,
                                     &self_peer_id,
                                     &dst_peer_id,
                                     class,
@@ -733,6 +758,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                         &sock_v4,
                                         sock_v6.as_ref(),
                                         &mut peers,
+                                        &peer_ciphers,
                                         &self_peer_id,
                                         &pid,
                                         class,
@@ -811,6 +837,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &sock_v4,
                                     sock_v6.as_ref(),
                                     &mut peers,
+                                    &peer_ciphers,
                                     &mut peer_net_info,
                                     &self_peer_id,
                                     local_nat_cur,
@@ -839,6 +866,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                                 &sock_v4,
                                                 sock_v6.as_ref(),
                                                 &mut peers,
+                                                &peer_ciphers,
                                                 &mut peer_net_info,
                                                 &self_peer_id,
                                                 local_nat_cur,
@@ -875,6 +903,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &sock_v4,
                                     sock_v6.as_ref(),
                                     &mut peers,
+                                    &peer_ciphers,
                                     &mut peer_net_info,
                                     &self_peer_id,
                                     local_nat_cur,
@@ -906,6 +935,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &sock_v4,
                                     sock_v6.as_ref(),
                                     &mut peers,
+                                    &peer_ciphers,
                                     &self_peer_id,
                                     &dst_peer_id,
                                     class,
@@ -941,6 +971,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                         &sock_v4,
                                         sock_v6.as_ref(),
                                         &mut peers,
+                                        &peer_ciphers,
                                         &self_peer_id,
                                         &pid,
                                         class,
@@ -987,14 +1018,32 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                             let Some((addr, is_relay)) = target else {
                                 continue;
                             };
+                            let (wire_flags, enc_buf): (u8, Option<Vec<u8>>) =
+                                if let Some(cipher) = peer_ciphers.get(&item.dst_peer_id) {
+                                    match cipher.encrypt(
+                                        FrameKind::Data,
+                                        item.class,
+                                        FLAG_ENCRYPTED,
+                                        &self_peer_id,
+                                        &item.dst_peer_id,
+                                        &item.payload,
+                                    ) {
+                                        Some(ct) => (FLAG_ENCRYPTED, Some(ct)),
+                                        None => continue,
+                                    }
+                                } else {
+                                    (0, None)
+                                };
+                            let final_payload: &[u8] =
+                                enc_buf.as_deref().unwrap_or(item.payload.as_slice());
                             Frame::encode_into(
                                 FrameKind::Data,
                                 item.class,
-                                0,
+                                wire_flags,
                                 item.seq,
                                 &self_peer_id,
                                 &item.dst_peer_id,
-                                &item.payload,
+                                final_payload,
                                 &mut tx_scratch,
                             );
                             let wire: &[u8] = if is_relay {
@@ -1484,6 +1533,7 @@ async fn send_abstract_payload(
     sock_v4: &UdpSocket,
     sock_v6: Option<&Arc<UdpSocket>>,
     peers: &mut HashMap<String, PeerLink>,
+    peer_ciphers: &HashMap<String, PeerCipher>,
     self_peer_id: &str,
     dst_peer_id: &str,
     class: TrafficClass,
@@ -1492,17 +1542,64 @@ async fn send_abstract_payload(
 ) {
     let now = Instant::now();
     if payload.len() <= CHUNK_PAYLOAD_MAX {
-        send_speedtest_pkt(
-            sock_v4,
-            sock_v6,
-            peers,
-            self_peer_id,
-            dst_peer_id,
-            0,
-            payload.to_vec(),
-            now,
-        )
-        .await;
+        let (flags, wire_payload) = if let Some(cipher) = peer_ciphers.get(dst_peer_id) {
+            let Some(ct) = cipher.encrypt(
+                FrameKind::Data,
+                class,
+                FLAG_ENCRYPTED,
+                self_peer_id,
+                dst_peer_id,
+                payload,
+            ) else {
+                return;
+            };
+            (FLAG_ENCRYPTED, ct)
+        } else {
+            (0, payload.to_vec())
+        };
+        let route = select_route(peers, dst_peer_id, now);
+        let frame = Frame {
+            kind: FrameKind::Data,
+            class,
+            flags,
+            seq: 0,
+            src: self_peer_id.to_string(),
+            dst: dst_peer_id.to_string(),
+            payload: wire_payload,
+        }
+        .encode();
+        match route {
+            ActiveRoute::Direct { addr, .. } => {
+                if send_udp_dual(sock_v4, sock_v6, &frame, addr).await {
+                    if let Some(l) = peers.get_mut(dst_peer_id) {
+                        l.stats.record_tx(frame.len());
+                    }
+                }
+            }
+            ActiveRoute::Relay { via_peer_id } => {
+                if let Some((relay_addr, _, _)) = peers
+                    .get(&via_peer_id)
+                    .and_then(|r| r.best_direct_path_readonly(now))
+                {
+                    let env = Frame {
+                        kind: FrameKind::Relay,
+                        class,
+                        flags: 0,
+                        seq: 0,
+                        src: self_peer_id.to_string(),
+                        dst: dst_peer_id.to_string(),
+                        payload: frame,
+                    }
+                    .encode();
+                    if send_udp_dual(sock_v4, sock_v6, &env, relay_addr).await {
+                        if let Some(r) = peers.get_mut(&via_peer_id) {
+                            r.stats.record_tx(env.len());
+                        }
+                    }
+                }
+            }
+            ActiveRoute::Probing => {}
+        }
         return;
     }
 
@@ -1518,14 +1615,30 @@ async fn send_abstract_payload(
 
     for (idx, chunk) in chunks.into_iter().enumerate() {
         let route = &schedule[idx % schedule.len()];
+        let (flags, wire_chunk) = if let Some(cipher) = peer_ciphers.get(dst_peer_id) {
+            let f = FLAG_MULTIPATH | FLAG_ENCRYPTED;
+            let Some(ct) = cipher.encrypt(
+                FrameKind::Data,
+                class,
+                f,
+                self_peer_id,
+                dst_peer_id,
+                &chunk,
+            ) else {
+                continue;
+            };
+            (f, ct)
+        } else {
+            (FLAG_MULTIPATH, chunk)
+        };
         let inner = Frame {
             kind: FrameKind::Data,
             class,
-            flags: FLAG_MULTIPATH,
+            flags,
             seq: idx as u64,
             src: self_peer_id.to_string(),
             dst: dst_peer_id.to_string(),
-            payload: chunk,
+            payload: wire_chunk,
         }
         .encode();
 
@@ -1569,6 +1682,7 @@ async fn handle_incoming_frame(
     sock_v4: &Arc<UdpSocket>,
     sock_v6: Option<&Arc<UdpSocket>>,
     peers: &mut HashMap<String, PeerLink>,
+    peer_ciphers: &HashMap<String, PeerCipher>,
     peer_net_info: &mut HashMap<String, (NatKind, bool, bool, bool)>,
     self_peer_id: &str,
     local_nat: NatKind,
@@ -1606,6 +1720,7 @@ async fn handle_incoming_frame(
                 sock_v4,
                 sock_v6,
                 peers,
+                peer_ciphers,
                 peer_net_info,
                 self_peer_id,
                 local_nat,
@@ -1716,14 +1831,42 @@ async fn handle_incoming_frame(
             }
         }
         FrameKind::Data => {
+            // Strict E2EE authentication & decryption:
+            // If a session cipher is established for `frame.src`, any business packet MUST carry
+            // FLAG_ENCRYPTED and pass ChaCha20-Poly1305 + AAD(src,dst) verification (blocks spoofing!).
+            let raw_data = if frame.flags & FLAG_ENCRYPTED != 0 {
+                let Some(cipher) = peer_ciphers.get(&frame.src) else {
+                    return;
+                };
+                let Some(pt) = cipher.decrypt(
+                    FrameKind::Data,
+                    frame.class,
+                    frame.flags,
+                    &frame.src,
+                    &frame.dst,
+                    &frame.payload,
+                ) else {
+                    return; // Tampered or spoofed packet -> drop silently!
+                };
+                pt
+            } else {
+                // Allow unencrypted synthetic speedtest/leave probes only; drop spoofed unencrypted business data!
+                let is_probe = (frame.payload.len() == 4 && &frame.payload[0..4] == LEAVE_MAGIC)
+                    || (frame.payload.len() >= 9 && &frame.payload[0..4] == SPEEDTEST_MAGIC);
+                if !is_probe && peer_ciphers.contains_key(&frame.src) {
+                    return;
+                }
+                frame.payload
+            };
+
             // Reassemble multi-path striped payloads transparently before inspecting or delivering.
             let payload = if frame.flags & FLAG_MULTIPATH != 0 {
-                let Some(full) = reassembler.push(&frame.src, &frame.payload, now) else {
+                let Some(full) = reassembler.push(&frame.src, &raw_data, now) else {
                     return;
                 };
                 full
             } else {
-                frame.payload
+                raw_data
             };
 
             if payload.len() == 4 && &payload[0..4] == LEAVE_MAGIC {

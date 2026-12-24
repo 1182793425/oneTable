@@ -61,8 +61,15 @@ pub enum SignalCmd {
 
 #[derive(Debug, Clone)]
 pub enum StartAction {
-    CreateRoom { name: String, password: Option<String> },
-    JoinRoom { room_id: String, password: Option<String> },
+    CreateRoom {
+        name: String,
+        password: Option<String>,
+        hidden: bool,
+    },
+    JoinRoom {
+        room_id: String,
+        password: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +104,7 @@ pub struct SignalHandle {
     pub evt_rx: Receiver<SignalEvent>,
 }
 
-fn to_ws_url(base_http: &str, nickname: &str) -> Result<String, String> {
+fn to_ws_url(base_http: &str, nickname: &str, access_key: &str) -> Result<String, String> {
     let trimmed = base_http.trim().trim_end_matches('/');
     let mut u = Url::parse(trimmed).map_err(|e| format!("服务器地址无效：{e}"))?;
     match u.scheme() {
@@ -111,13 +118,22 @@ fn to_ws_url(base_http: &str, nickname: &str) -> Result<String, String> {
         other => return Err(format!("不支持的协议：{other}")),
     }
     u.set_path("/ws/signal");
-    u.query_pairs_mut().append_pair("nickname", nickname);
+    {
+        let mut qp = u.query_pairs_mut();
+        qp.append_pair("nickname", nickname);
+        let ak = access_key.trim();
+        if !ak.is_empty() {
+            qp.append_pair("access_key", ak);
+        }
+    }
     Ok(u.to_string())
 }
 
 pub fn connect_and_enter(
     server_url: String,
+    access_key: String,
     nickname: String,
+    public_key: String,
     action: StartAction,
     egui_ctx: eframe::egui::Context,
 ) -> SignalHandle {
@@ -132,7 +148,7 @@ pub fn connect_and_enter(
     thread::spawn(move || {
         emit(SignalEvent::Connecting);
 
-        let ws_url = match to_ws_url(&server_url, &nickname) {
+        let ws_url = match to_ws_url(&server_url, &nickname, &access_key) {
             Ok(u) => u,
             Err(e) => {
                 emit(SignalEvent::Error(e));
@@ -153,8 +169,6 @@ pub fn connect_and_enter(
         // Switch underlying TCP stream to short read timeout so we can poll cmds & ping smoothly.
         set_read_timeout(&mut socket, Some(Duration::from_millis(80)));
 
-        // Ephemeral placeholder public key until crypto tunnel layer is wired.
-        let pub_key = format!("pending-{}", std::process::id());
         let net_hint = serde_json::json!({
             "nat_type": "unknown",
             "has_ipv6": false,
@@ -162,18 +176,23 @@ pub fn connect_and_enter(
         });
 
         let init_msg = match action {
-            StartAction::CreateRoom { name, password } => serde_json::json!({
+            StartAction::CreateRoom {
+                name,
+                password,
+                hidden,
+            } => serde_json::json!({
                 "type": "create_room",
                 "name": name,
                 "password": password,
-                "public_key": pub_key,
+                "hidden": hidden,
+                "public_key": public_key,
                 "network": net_hint,
             }),
             StartAction::JoinRoom { room_id, password } => serde_json::json!({
                 "type": "join_room",
                 "room_id": room_id,
                 "password": password,
-                "public_key": pub_key,
+                "public_key": public_key,
                 "network": net_hint,
             }),
         };
@@ -372,6 +391,7 @@ struct RoomsApiResponse {
 /// Fetches the public room lobby list from `<server_url>/api/rooms` on a background thread.
 pub fn fetch_rooms(
     server_url: String,
+    access_key: String,
     egui_ctx: eframe::egui::Context,
 ) -> Receiver<Result<Vec<RoomSummary>, String>> {
     let (tx, rx) = mpsc::channel();
@@ -384,9 +404,12 @@ pub fn fetch_rooms(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let out = cmd
-            .args(["-fsSL", "-k", "--max-time", "6", &url])
-            .output();
+        cmd.args(["-fsSL", "-k", "--max-time", "6"]);
+        let ak = access_key.trim();
+        if !ak.is_empty() {
+            cmd.args(["-H", &format!("X-Access-Key: {ak}")]);
+        }
+        let out = cmd.arg(&url).output();
 
         let res = match out {
             Ok(o) if o.status.success() => match serde_json::from_slice::<RoomsApiResponse>(&o.stdout) {
