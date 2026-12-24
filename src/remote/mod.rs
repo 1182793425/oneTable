@@ -700,6 +700,10 @@ fn run_host_loop(
             }
         }
 
+        // Poll local host mouse every loop tick so moving the host mouse immediately
+        // pauses incoming remote control for 3 seconds (even on a static screen).
+        input::poll_local_mouse_activity();
+
         let frame_interval = Duration::from_micros(1_000_000 / enc.params().fps.max(15) as u64);
         // Do NOT sleep blindly before AcquireNextFrame: DWM's kernel VSync event already paces
         // DXGI at the exact monitor refresh rate! Blocking up to 8ms catches every VSync with 0 misses.
@@ -744,7 +748,9 @@ fn run_host_loop(
             if (frame.has_image_update && within_fps_budget) || need_idr {
                 tex_to_encode = Some(frame.texture);
             }
-        } else if need_idr {
+        } else if need_idr || last_encode_at.elapsed() >= Duration::from_secs(1) {
+            // Static desktop drops automatically to 1 FPS keepalive (zero wasted bandwidth),
+            // and immediately ramps back to full 60/120 FPS the microsecond screen content moves!
             tex_to_encode = cap.last_texture();
         } else if let Ok(trailing) = enc.drain_ready() {
             // Flush any trailing async MFT packet immediately so the last desktop frame is never stuck!

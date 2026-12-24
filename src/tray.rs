@@ -352,9 +352,18 @@ mod win_impl {
         state.ctx.request_repaint();
     }
 
-    unsafe fn trigger_exit(state: &TrayState) {
+    unsafe fn trigger_exit(tray_hwnd: HWND, state: &TrayState) {
+        // 1. Immediately remove the tray icon from the Windows notification area so it NEVER lingers!
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = tray_hwnd;
+        nid.uID = TRAY_UID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+
+        // 2. Signal app exit and wake the main winit/eframe window even when hidden in tray.
         state.exit_requested.store(true, Ordering::SeqCst);
         let _ = state.tx.send(TrayEvent::Exit);
+        state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         let mut h = state.main_hwnd.load(Ordering::SeqCst);
         if h == 0 {
             h = find_own_main_window();
@@ -363,7 +372,6 @@ mod win_impl {
             }
         }
         if h != 0 {
-            // Directly post WM_CLOSE to the main winit HWND so it wakes immediately even if hidden.
             PostMessageW(h as HWND, WM_CLOSE, 0, 0);
         }
         state.ctx.request_repaint();
@@ -398,7 +406,7 @@ mod win_impl {
         if cmd == MENU_SHOW {
             trigger_show(state);
         } else if cmd == MENU_EXIT {
-            trigger_exit(state);
+            trigger_exit(hwnd, state);
         }
     }
 

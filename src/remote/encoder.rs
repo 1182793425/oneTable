@@ -478,28 +478,21 @@ mod win_enc {
                             .map_err(|e| format!("ProcessInput 失败：{e}"))?;
                     }
 
-                    // 3d. Wait for THIS frame's METransformHaveOutput (up to 12ms) so encoded
-                    //     frames are NEVER trapped inside the MFT waiting for the next screen change!
-                    let poll_deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(12);
-                    loop {
-                        let mut got_output = false;
-                        while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                            let t = ev.GetType().unwrap_or(0);
-                            if t == METransformNeedInput.0 as u32 {
-                                self.pending_need_input += 1;
-                            } else if t == METransformHaveOutput.0 as u32 {
-                                if let Some(pkt) = self.drain_one_output()? {
-                                    packets.push(pkt);
-                                    got_output = true;
-                                }
+                    // 3d. Block directly on the MFT's kernel event for THIS frame's HaveOutput
+                    //     (zero sleep(200us)->1ms quantization! Wakes the exact microsecond GPU finishes).
+                    for _ in 0..8 {
+                        let Ok(ev) = ev_gen.GetEvent(wait_flag) else {
+                            break;
+                        };
+                        let t = ev.GetType().unwrap_or(0);
+                        if t == METransformNeedInput.0 as u32 {
+                            self.pending_need_input += 1;
+                        } else if t == METransformHaveOutput.0 as u32 {
+                            if let Some(pkt) = self.drain_one_output()? {
+                                packets.push(pkt);
+                                break;
                             }
                         }
-                        if got_output || std::time::Instant::now() >= poll_deadline {
-                            break;
-                        }
-                        std::thread::yield_now();
-                        std::thread::sleep(std::time::Duration::from_micros(200));
                     }
                 } else {
                     self.mft

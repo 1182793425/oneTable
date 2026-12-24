@@ -1620,7 +1620,12 @@ impl OneTableApp {
                 }
                 UpdateEvent::Downloading => {
                     self.update_downloading = true;
-                    self.set_status("正在下载更新…", false);
+                    self.set_status("正在下载更新…（点击按钮可取消）", false);
+                }
+                UpdateEvent::Cancelled => {
+                    self.update_downloading = false;
+                    self.updater = None;
+                    self.set_status("已取消更新下载", false);
                 }
                 UpdateEvent::ReadyToRestart => {
                     self.update_downloading = false;
@@ -1659,6 +1664,14 @@ impl OneTableApp {
         self.update_downloading = true;
         self.set_status("正在下载更新…", false);
         self.updater = Some(updater::download_and_install(url, ctx.clone()));
+    }
+
+    fn cancel_install_update(&mut self) {
+        if let Some(u) = &self.updater {
+            u.cancel();
+        }
+        self.update_downloading = false;
+        self.set_status("正在取消更新下载…", false);
     }
 
     fn open_lobby(&mut self, ctx: &egui::Context) {
@@ -1781,13 +1794,22 @@ impl OneTableApp {
                             Self::resize_viewport(ctx, SETTINGS_SIZE);
                         }
                         if show_settings && has_update {
-                            let btn = egui::Button::new(
-                                egui::RichText::new(if downloading { "更新中" } else { "有更新" })
-                                    .color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(22, 163, 74));
-                            if ui.add_enabled(!downloading, btn).clicked() {
-                                do_install_update = true;
+                            if downloading {
+                                let btn = egui::Button::new(
+                                    egui::RichText::new("取消下载").color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(220, 38, 38));
+                                if ui.add(btn).clicked() {
+                                    self.cancel_install_update();
+                                }
+                            } else {
+                                let btn = egui::Button::new(
+                                    egui::RichText::new("有更新").color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(22, 163, 74));
+                                if ui.add(btn).clicked() {
+                                    do_install_update = true;
+                                }
                             }
                         }
                     });
@@ -3629,34 +3651,34 @@ impl OneTableApp {
                                     let peer_sharing_menu =
                                         pstat.map(|s| s.remote_sharing).unwrap_or(false);
                                     row_resp.context_menu(|ui| {
-                                        // Per-peer voice volume slider (0%..200%) + quick mute
+                                        // Clean, compact per-peer voice slider (no redundant text number above)
                                         let cur_vol = self
                                             .peer_voice_volumes
                                             .get(pid)
                                             .copied()
                                             .unwrap_or(1.0);
                                         let mut pct = (cur_vol * 100.0).round() as u32;
-                                        ui.label(
-                                            egui::RichText::new(format!("语音音量：{pct}%"))
-                                                .size(11.5)
-                                                .strong(),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(&mut pct, 0..=200)
-                                                    .show_value(false),
-                                            )
-                                            .changed()
-                                        {
-                                            let nv = (pct as f32) / 100.0;
-                                            self.peer_voice_volumes.insert(pid.clone(), nv);
-                                            if let Some(v) = &self.voice {
-                                                v.set_peer_volume(pid, nv);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().slider_width = 96.0;
+                                            ui.label(egui::RichText::new("音量").size(11.5));
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut pct, 0..=200)
+                                                        .show_value(false),
+                                                )
+                                                .on_hover_text(format!("{pct}%"))
+                                                .changed()
+                                            {
+                                                let nv = (pct as f32) / 100.0;
+                                                self.peer_voice_volumes.insert(pid.clone(), nv);
+                                                if let Some(v) = &self.voice {
+                                                    v.set_peer_volume(pid, nv);
+                                                }
                                             }
-                                        }
+                                        });
                                         if ui
                                             .button(if cur_vol <= 0.001 {
-                                                "恢复此人声音 (100%)"
+                                                "恢复此人声音"
                                             } else {
                                                 "静音此人"
                                             })
@@ -4063,19 +4085,24 @@ impl OneTableApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if self.available_update.is_some() {
+                                        if self.update_downloading {
                                             let btn = egui::Button::new(
-                                                egui::RichText::new(if self.update_downloading {
-                                                    "下载中…"
-                                                } else {
-                                                    "立即更新"
-                                                })
-                                                .color(egui::Color32::WHITE),
+                                                egui::RichText::new("取消下载")
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(220, 38, 38))
+                                            .min_size(egui::vec2(82.0, ROW_H));
+                                            if ui.add(btn).clicked() {
+                                                self.cancel_install_update();
+                                            }
+                                        } else if self.available_update.is_some() {
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new("立即更新")
+                                                    .color(egui::Color32::WHITE),
                                             )
                                             .fill(egui::Color32::from_rgb(22, 163, 74))
                                             .min_size(egui::vec2(82.0, ROW_H));
-                                            if ui.add_enabled(!self.update_downloading, btn).clicked()
-                                            {
+                                            if ui.add(btn).clicked() {
                                                 install_clicked = true;
                                             }
                                         } else if ui

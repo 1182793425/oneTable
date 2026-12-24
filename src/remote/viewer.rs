@@ -71,7 +71,7 @@ impl ViewerHandle {
 pub fn spawn_viewer_window(
     host_name: String,
     initial_params: StreamParams,
-    on_input: impl Fn(RemoteInputEvent) + Send + 'static,
+    on_input: impl Fn(RemoteInputEvent) + Send + Sync + 'static,
     on_stroke: impl Fn(StrokeSeg) + Send + 'static,
     on_need_idr: impl Fn(&'static str) + Send + 'static,
     on_closed: impl Fn() + Send + 'static,
@@ -115,7 +115,11 @@ pub fn spawn_viewer_window(
 mod win_view {
     use std::{
         mem::zeroed,
-        sync::mpsc::{Receiver, Sender},
+        sync::{
+            atomic::{AtomicBool, AtomicIsize, Ordering},
+            mpsc::{Receiver, Sender},
+            Arc, Mutex, OnceLock,
+        },
         time::{Duration, Instant},
     };
 
@@ -132,7 +136,8 @@ mod win_view {
                     ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
                     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
                     ID3D11VideoProcessorOutputView, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_VIDEO_COLOR,
+                    D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
                     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
                     D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
                     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -167,18 +172,19 @@ mod win_view {
                 Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW},
                 Input::KeyboardAndMouse::{VK_F11, VK_RETURN},
                 WindowsAndMessaging::{
-                    AppendMenuW, CreateIconIndirect, CreateMenu, CreatePopupMenu, CreateWindowExW,
-                    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-                    DrawMenuBar, GetClientRect, GetWindowLongPtrW, GetWindowRect, ModifyMenuW,
-                    PeekMessageW, RegisterClassW, SetCursor, SetMenu, SetWindowLongPtrW,
-                    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
-                    GWLP_USERDATA, GWL_STYLE, HCURSOR, HICON, HMENU, HWND_TOP, ICONINFO,
-                    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_HELP, MF_POPUP, MF_SEPARATOR,
-                    MF_STRING, MSG, PM_REMOVE,
-                    SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, WM_CLOSE,
-                    WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                    WM_MOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
+                    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreateMenu, CreatePopupMenu,
+                    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+                    DispatchMessageW, DrawMenuBar, GetClientRect, GetForegroundWindow,
+                    GetWindowLongPtrW, GetWindowRect, ModifyMenuW, PeekMessageW, RegisterClassW,
+                    SetCursor, SetMenu, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+                    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+                    CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HCURSOR, HHOOK, HICON, HMENU,
+                    HWND_TOP, ICONINFO, KBDLLHOOKSTRUCT, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED,
+                    MF_HELP, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SWP_FRAMECHANGED,
+                    SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, WH_KEYBOARD_LL, WM_CLOSE, WM_COMMAND,
+                    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+                    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+                    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
                     WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
                 },
             },
@@ -249,8 +255,73 @@ mod win_view {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    // Low-level keyboard hook globals: while the viewer window has foreground focus AND is
+    // actively controlling, ALL hardware keystrokes (including Win, Alt+Tab, system shortcuts,
+    // and pre-IME physical scan codes) go exclusively to the remote host and NEVER leak locally!
+    static HOOK_VIEWER_HWND: AtomicIsize = AtomicIsize::new(0);
+    static HOOK_CONTROL_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static HOOK_INPUT_CB: OnceLock<Mutex<Option<Arc<dyn Fn(RemoteInputEvent) + Send + Sync>>>> =
+        OnceLock::new();
+
+    unsafe extern "system" fn ll_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 && HOOK_CONTROL_ACTIVE.load(Ordering::Relaxed) {
+            let target_hwnd = HOOK_VIEWER_HWND.load(Ordering::Relaxed);
+            if target_hwnd != 0 && GetForegroundWindow().0 as isize == target_hwnd {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let vk = kb.vkCode as u16;
+                if vk != VK_F11.0 {
+                    let msg = wparam.0 as u32;
+                    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                    if is_down || is_up {
+                        let scan = (kb.scanCode & 0xff) as u16;
+                        let extended = (kb.flags.0 & 0x01) != 0; // LLKHF_EXTENDED
+                        if let Some(lock) = HOOK_INPUT_CB.get() {
+                            if let Ok(guard) = lock.lock() {
+                                if let Some(ref cb) = *guard {
+                                    cb(RemoteInputEvent::Key {
+                                        vk,
+                                        scan,
+                                        extended,
+                                        down: is_down,
+                                    });
+                                    return LRESULT(1); // Swallow locally so host has exclusive focus!
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+    }
+
+    /// Computes the largest aspect-ratio-preserving centered rectangle inside `(dst_w, dst_h)`
+    /// (letterbox / pillarbox, NEVER stretching the remote desktop!).
+    fn compute_fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> RECT {
+        let sw = src_w.max(1) as f64;
+        let sh = src_h.max(1) as f64;
+        let dw = dst_w.max(1) as f64;
+        let dh = dst_h.max(1) as f64;
+        let scale = (dw / sw).min(dh / sh);
+        let fit_w = (sw * scale).round().clamp(1.0, dw) as i32;
+        let fit_h = (sh * scale).round().clamp(1.0, dh) as i32;
+        let left = ((dst_w as i32 - fit_w) / 2).max(0);
+        let top = ((dst_h as i32 - fit_h) / 2).max(0);
+        RECT {
+            left,
+            top,
+            right: left + fit_w,
+            bottom: top + fit_h,
+        }
+    }
+
     struct WindowCallbacks {
-        on_input: Box<dyn Fn(RemoteInputEvent)>,
+        on_input: Arc<dyn Fn(RemoteInputEvent) + Send + Sync>,
         on_stroke: Box<dyn Fn(StrokeSeg)>,
         ui_tx: Sender<ViewerUiAction>,
         overlay: OverlayHandle,
@@ -258,6 +329,7 @@ mod win_view {
         params: StreamParams,
         host_max_w: u32,
         host_max_h: u32,
+        video_rect: RECT,
         telemetry_text: String,
         pen_enabled: bool,
         pen_drawing: bool,
@@ -648,6 +720,18 @@ mod win_view {
                 .VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
             self.video_ctx
                 .VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            let black_bg = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            self.video_ctx
+                .VideoProcessorSetOutputBackgroundColor(&processor, false, &black_bg);
 
             self.vp_enum = Some(vp_enum);
             self.processor = Some(processor);
@@ -662,15 +746,15 @@ mod win_view {
             subresource: u32,
             src_w: u32,
             src_h: u32,
-        ) {
+        ) -> Option<RECT> {
             if self.ensure_processor(src_w, src_h).is_err() {
-                return;
+                return None;
             }
             let (Some(vp_enum), Some(processor)) = (&self.vp_enum, &self.processor) else {
-                return;
+                return None;
             };
             let Ok(back_buf) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) else {
-                return;
+                return None;
             };
 
             let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -689,9 +773,9 @@ mod win_view {
                 .CreateVideoProcessorInputView(tex, vp_enum, &iv_desc, Some(&mut in_view))
                 .is_err()
             {
-                return;
+                return None;
             }
-            let Some(in_view) = in_view else { return };
+            let Some(in_view) = in_view else { return None };
 
             let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -705,9 +789,9 @@ mod win_view {
                 .CreateVideoProcessorOutputView(&back_buf, vp_enum, &ov_desc, Some(&mut out_view))
                 .is_err()
             {
-                return;
+                return None;
             }
-            let Some(out_view) = out_view else { return };
+            let Some(out_view) = out_view else { return None };
 
             let src_rect = RECT {
                 left: 0,
@@ -715,18 +799,20 @@ mod win_view {
                 right: src_w as i32,
                 bottom: src_h as i32,
             };
-            let dst_rect = RECT {
+            let full_rect = RECT {
                 left: 0,
                 top: 0,
                 right: self.dst_w as i32,
                 bottom: self.dst_h as i32,
             };
+            // Preserve exact host aspect ratio (letterbox/pillarbox with pure black bars, NO stretching!)
+            let fit_rect = compute_fit_rect(src_w, src_h, self.dst_w, self.dst_h);
             self.video_ctx
                 .VideoProcessorSetStreamSourceRect(processor, 0, true, Some(&src_rect));
             self.video_ctx
-                .VideoProcessorSetStreamDestRect(processor, 0, true, Some(&dst_rect));
+                .VideoProcessorSetStreamDestRect(processor, 0, true, Some(&fit_rect));
             self.video_ctx
-                .VideoProcessorSetOutputTargetRect(processor, true, Some(&dst_rect));
+                .VideoProcessorSetOutputTargetRect(processor, true, Some(&full_rect));
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -742,6 +828,7 @@ mod win_view {
                 DXGI_PRESENT(0)
             };
             let _ = self.swap_chain.Present(0, present_flags);
+            Some(fit_rect)
         }
     }
 
@@ -965,14 +1052,13 @@ mod win_view {
                     }
                 }
                 WM_MOUSEMOVE => {
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    let cw = (rc.right - rc.left).max(1) as f32;
-                    let ch = (rc.bottom - rc.top).max(1) as f32;
+                    let vr = cb.video_rect;
+                    let vw = (vr.right - vr.left).max(1) as f32;
+                    let vh = (vr.bottom - vr.top).max(1) as f32;
                     let x = (lparam.0 & 0xffff) as i16 as f32;
                     let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
-                    let nx = (x / cw).clamp(0.0, 1.0);
-                    let ny = (y / ch).clamp(0.0, 1.0);
+                    let nx = ((x - vr.left as f32) / vw).clamp(0.0, 1.0);
+                    let ny = ((y - vr.top as f32) / vh).clamp(0.0, 1.0);
                     if cb.pen_enabled {
                         if cb.pen_drawing {
                             if let Some((lx, ly)) = cb.pen_last {
@@ -1000,14 +1086,16 @@ mod win_view {
                 }
                 WM_LBUTTONDOWN => {
                     if cb.pen_enabled {
-                        let mut rc = RECT::default();
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let cw = (rc.right - rc.left).max(1) as f32;
-                        let ch = (rc.bottom - rc.top).max(1) as f32;
+                        let vr = cb.video_rect;
+                        let vw = (vr.right - vr.left).max(1) as f32;
+                        let vh = (vr.bottom - vr.top).max(1) as f32;
                         let x = (lparam.0 & 0xffff) as i16 as f32;
                         let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
                         cb.pen_drawing = true;
-                        cb.pen_last = Some(((x / cw).clamp(0.0, 1.0), (y / ch).clamp(0.0, 1.0)));
+                        cb.pen_last = Some((
+                            ((x - vr.left as f32) / vw).clamp(0.0, 1.0),
+                            ((y - vr.top as f32) / vh).clamp(0.0, 1.0),
+                        ));
                     } else if cb.control_enabled() {
                         (cb.on_input)(RemoteInputEvent::MouseButton {
                             button: 0,
@@ -1090,7 +1178,10 @@ mod win_view {
                         cb.toggle_fullscreen = true;
                         return LRESULT(0);
                     }
-                    if cb.control_enabled() && !cb.pen_enabled {
+                    if cb.control_enabled()
+                        && !cb.pen_enabled
+                        && !HOOK_CONTROL_ACTIVE.load(Ordering::Relaxed)
+                    {
                         let scan = ((lparam.0 >> 16) & 0xff) as u16;
                         let extended = ((lparam.0 >> 24) & 1) != 0;
                         (cb.on_input)(RemoteInputEvent::Key {
@@ -1107,7 +1198,10 @@ mod win_view {
                     if vk == VK_F11.0 {
                         return LRESULT(0);
                     }
-                    if cb.control_enabled() && !cb.pen_enabled {
+                    if cb.control_enabled()
+                        && !cb.pen_enabled
+                        && !HOOK_CONTROL_ACTIVE.load(Ordering::Relaxed)
+                    {
                         let scan = ((lparam.0 >> 16) & 0xff) as u16;
                         let extended = ((lparam.0 >> 24) & 1) != 0;
                         (cb.on_input)(RemoteInputEvent::Key {
@@ -1138,7 +1232,7 @@ mod win_view {
         initial_params: StreamParams,
         cmd_rx: Receiver<ViewerCmd>,
         ui_tx: Sender<ViewerUiAction>,
-        on_input: impl Fn(RemoteInputEvent) + Send + 'static,
+        on_input: impl Fn(RemoteInputEvent) + Send + Sync + 'static,
         on_stroke: impl Fn(StrokeSeg) + Send + 'static,
         on_need_idr: impl Fn(&'static str) + Send + 'static,
         on_closed: impl Fn() + Send + 'static,
@@ -1186,8 +1280,17 @@ mod win_view {
             let (ox, oy, ow, oh) = client_screen_rect(hwnd);
             let overlay = spawn_rect_overlay(ox, oy, ow, oh);
 
+            let on_input_arc: Arc<dyn Fn(RemoteInputEvent) + Send + Sync> = Arc::new(on_input);
+            let hook_slot = HOOK_INPUT_CB.get_or_init(|| Mutex::new(None));
+            if let Ok(mut g) = hook_slot.lock() {
+                *g = Some(Arc::clone(&on_input_arc));
+            }
+            HOOK_VIEWER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            HOOK_CONTROL_ACTIVE.store(false, Ordering::SeqCst);
+            let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0).ok();
+
             let mut callbacks = Box::new(WindowCallbacks {
-                on_input: Box::new(on_input),
+                on_input: on_input_arc,
                 on_stroke: Box::new(on_stroke),
                 ui_tx,
                 overlay: overlay.clone(),
@@ -1195,6 +1298,12 @@ mod win_view {
                 params: initial_params,
                 host_max_w: 1920,
                 host_max_h: 1080,
+                video_rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: win_w,
+                    bottom: win_h,
+                },
                 telemetry_text: "连接中 · --ms · ↑0 B/s  ↓0 B/s".to_string(),
                 pen_enabled: false,
                 pen_drawing: false,
@@ -1287,8 +1396,14 @@ mod win_view {
 
                 if callbacks.moved_or_sized {
                     callbacks.moved_or_sized = false;
-                    let (nx, ny, nw, nh) = client_screen_rect(hwnd);
-                    overlay.set_rect(nx, ny, nw, nh);
+                    let (nx, ny, _, _) = client_screen_rect(hwnd);
+                    let vr = callbacks.video_rect;
+                    overlay.set_rect(
+                        nx + vr.left,
+                        ny + vr.top,
+                        (vr.right - vr.left).max(16),
+                        (vr.bottom - vr.top).max(16),
+                    );
                 }
 
                 let mut got_work = false;
@@ -1348,12 +1463,21 @@ mod win_view {
                                                 for f in frames {
                                                     fps_counter += 1;
                                                     dec_frames_accum += 1;
-                                                    renderer.present_nv12(
+                                                    if let Some(fit) = renderer.present_nv12(
                                                         &f.texture,
                                                         f.subresource_idx,
                                                         f.width,
                                                         f.height,
-                                                    );
+                                                    ) {
+                                                        if fit.left != callbacks.video_rect.left
+                                                            || fit.top != callbacks.video_rect.top
+                                                            || fit.right != callbacks.video_rect.right
+                                                            || fit.bottom != callbacks.video_rect.bottom
+                                                        {
+                                                            callbacks.video_rect = fit;
+                                                            callbacks.moved_or_sized = true;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1409,6 +1533,8 @@ mod win_view {
                         }
                         ViewerCmd::SetControlState(st) => {
                             callbacks.control_state = st;
+                            HOOK_CONTROL_ACTIVE
+                                .store(st == ViewerControlState::Controlling, Ordering::SeqCst);
                             // Entering control mode automatically disables & locks out pen!
                             if st == ViewerControlState::Controlling {
                                 callbacks.pen_enabled = false;
@@ -1513,6 +1639,16 @@ mod win_view {
                 }
             }
 
+            HOOK_CONTROL_ACTIVE.store(false, Ordering::SeqCst);
+            HOOK_VIEWER_HWND.store(0, Ordering::SeqCst);
+            if let Some(lock) = HOOK_INPUT_CB.get() {
+                if let Ok(mut g) = lock.lock() {
+                    *g = None;
+                }
+            }
+            if let Some(h) = kb_hook {
+                let _ = UnhookWindowsHookEx(h);
+            }
             overlay.close();
             if let Some(m) = active_menu.take() {
                 let _ = SetMenu(hwnd, None);

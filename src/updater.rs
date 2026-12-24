@@ -3,8 +3,13 @@
 
 use std::{
     process::Command,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
     thread,
+    time::Duration,
 };
 
 #[cfg(windows)]
@@ -50,12 +55,20 @@ pub enum UpdateEvent {
     UpToDate,
     Available(RemoteVersionInfo),
     Downloading,
+    Cancelled,
     ReadyToRestart,
     Error(String),
 }
 
 pub struct UpdateHandle {
     pub rx: Receiver<UpdateEvent>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl UpdateHandle {
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
 }
 
 fn hidden_cmd(program: &str) -> Command {
@@ -156,11 +169,16 @@ pub fn check_update(ctx: egui::Context) -> UpdateHandle {
         ctx.request_repaint();
     });
 
-    UpdateHandle { rx }
+    UpdateHandle {
+        rx,
+        cancel_flag: Arc::new(AtomicBool::new(false)),
+    }
 }
 
 pub fn download_and_install(url: String, ctx: egui::Context) -> UpdateHandle {
     let (tx, rx) = mpsc::channel();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel_flag);
     thread::spawn(move || {
         let _ = tx.send(UpdateEvent::Downloading);
         ctx.request_repaint();
@@ -182,7 +200,7 @@ pub fn download_and_install(url: String, ctx: egui::Context) -> UpdateHandle {
             url.trim()
         };
 
-        let out = hidden_cmd("curl.exe")
+        let mut child = match hidden_cmd("curl.exe")
             .args([
                 "-fSL",
                 "--max-time",
@@ -193,11 +211,34 @@ pub fn download_and_install(url: String, ctx: egui::Context) -> UpdateHandle {
                 &tmp_exe.to_string_lossy(),
                 target_url,
             ])
-            .output();
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = tx.send(UpdateEvent::Error("无法启动 curl.exe 下载更新".to_string()));
+                ctx.request_repaint();
+                return;
+            }
+        };
 
-        match out {
-            Ok(o) if o.status.success() && tmp_exe.exists() => {
-                // Spawn a tiny detached helper that waits for this process to exit, swaps, and relaunches.
+        let status = loop {
+            if cancel_bg.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&tmp_exe);
+                let _ = tx.send(UpdateEvent::Cancelled);
+                ctx.request_repaint();
+                return;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => thread::sleep(Duration::from_millis(80)),
+                Err(e) => break Err(e),
+            }
+        };
+
+        match status {
+            Ok(st) if st.success() && tmp_exe.exists() => {
                 let bat_path = parent.join("onetable_update.bat");
                 let cur_s = cur_exe.to_string_lossy();
                 let tmp_s = tmp_exe.to_string_lossy();
@@ -222,20 +263,15 @@ pub fn download_and_install(url: String, ctx: egui::Context) -> UpdateHandle {
                     let _ = tx.send(UpdateEvent::Error("无法写入更新脚本".to_string()));
                 }
             }
-            Ok(o) => {
+            _ => {
                 let _ = std::fs::remove_file(&tmp_exe);
-                let msg = String::from_utf8_lossy(&o.stderr);
-                let brief = msg.lines().next().unwrap_or("下载失败").trim();
-                let _ = tx.send(UpdateEvent::Error(format!("下载更新失败：{brief}")));
-            }
-            Err(_) => {
                 let _ = tx.send(UpdateEvent::Error("下载更新失败，请稍后重试".to_string()));
             }
         }
         ctx.request_repaint();
     });
 
-    UpdateHandle { rx }
+    UpdateHandle { rx, cancel_flag }
 }
 
 #[cfg(test)]
