@@ -132,6 +132,19 @@ mod win_dec {
             }
         }
 
+        /// Flushes internal MFT reorder/error state so the next IDR keyframe decodes cleanly.
+        pub fn flush(&mut self) {
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = self
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = self
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+        }
+
         /// Feeds one Annex B frame and returns any GPU-resident NV12 frames produced.
         pub fn decode_frame(&mut self, annexb: &[u8]) -> Result<Vec<DecodedGpuFrame>, String> {
             unsafe {

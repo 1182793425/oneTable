@@ -375,6 +375,8 @@ fn run_host_loop(
     let mut effective_bitrate_kbps = desired_params.bitrate_kbps;
     let mut last_cc_at = Instant::now();
     let mut idr_fec_boost_until: Option<Instant> = None;
+    let mut idr_req_window_start = Instant::now();
+    let mut idr_req_in_window: u32 = 0;
     let mut need_idr = false;
     let mut loss_pct: f32 = 0.0;
     let mut frame_id: u32 = 1;
@@ -588,7 +590,40 @@ fn run_host_loop(
                     need_idr = true;
                     // Viewer reported unrecoverable packet loss -> immediately boost RS FEC for 10s
                     // so the recovery IDR keyframe is guaranteed to arrive intact!
-                    idr_fec_boost_until = Some(Instant::now() + Duration::from_secs(10));
+                    let now_idr = Instant::now();
+                    idr_fec_boost_until = Some(now_idr + Duration::from_secs(10));
+                    if now_idr.duration_since(idr_req_window_start) > Duration::from_secs(4) {
+                        idr_req_window_start = now_idr;
+                        idr_req_in_window = 1;
+                    } else {
+                        idr_req_in_window += 1;
+                    }
+                    // If a viewer keeps requesting IDR (e.g. WAN/relay congestion or GPU driver
+                    // ignoring ForceKeyFrame), step down bitrate & recreate encoder automatically!
+                    if idr_req_in_window == 3 {
+                        let new_br = ((effective_bitrate_kbps as f32) * 0.75)
+                            .round()
+                            .clamp(3_000.0, desired_params.bitrate_kbps as f32)
+                            as u32;
+                        if new_br != effective_bitrate_kbps {
+                            effective_bitrate_kbps = new_br;
+                            if let Some(ref mut enc) = encoder {
+                                enc.set_dynamic_bitrate(new_br);
+                            }
+                            logger::info(
+                                "remote",
+                                format!("检测到连续丢帧请求 IDR，自动降码率至 {new_br} kbps"),
+                            );
+                        }
+                    } else if idr_req_in_window >= 6 {
+                        logger::warn(
+                            "remote",
+                            "连续 6 次 IDR 请求未恢复，自动重建硬编码器以强制刷新关键帧",
+                        );
+                        encoder = None;
+                        idr_req_window_start = now_idr;
+                        idr_req_in_window = 0;
+                    }
                 }
                 HostCtrl::UpdateLossPct(l) => {
                     loss_pct = l;
@@ -1141,7 +1176,7 @@ impl RemoteViewerSession {
         self.viewer.send(ViewerCmd::RawVideoShard(packet.to_vec()));
     }
 
-    pub fn poll_tick(&mut self, rtt_ms: u32, tx_bps: u64, rx_bps: u64, conn_mode: String) {
+    pub fn poll_tick(&mut self, rtt_ms: Option<u32>, tx_bps: u64, rx_bps: u64, conn_mode: String) {
         let mut actions = Vec::new();
         while let Ok(act) = self.ui_rx.try_recv() {
             actions.push(act);
@@ -1155,7 +1190,7 @@ impl RemoteViewerSession {
             }
         }
 
-        self.rtt_ms.store(rtt_ms, Ordering::Relaxed);
+        self.rtt_ms.store(rtt_ms.unwrap_or(20), Ordering::Relaxed);
         self.viewer.send(ViewerCmd::SetNetStats {
             rtt_ms,
             tx_bps,

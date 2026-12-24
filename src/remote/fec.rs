@@ -459,16 +459,23 @@ impl VideoFecReceiver {
         actions
     }
 
-    /// Expires stalled partial frames after a bounded wait (`max(35ms, rtt)`).
+    /// Expires stalled partial frames after a bounded wait:
+    /// - P-frames: `clamp(rtt + 25ms, 45ms..140ms)` for fast recovery.
+    /// - IDR keyframes: `clamp(rtt * 2 + 120ms, 180ms..450ms)` so large paced WAN/Relay
+    ///   keyframes (150-300 shards) are never prematurely killed mid-flight!
     pub fn poll_timeout(&mut self, rtt_ms: u32) -> Option<RecvAction> {
         let now = Instant::now();
-        let max_wait = Duration::from_millis((rtt_ms as u64).clamp(35, 120));
         let oldest = self
             .in_flight
             .iter()
             .next()
-            .map(|(&id, asm)| (id, asm.first_rx));
-        if let Some((oldest_id, first_rx)) = oldest {
+            .map(|(&id, asm)| (id, asm.first_rx, asm.is_idr));
+        if let Some((oldest_id, first_rx, is_idr)) = oldest {
+            let max_wait = if is_idr {
+                Duration::from_millis((rtt_ms as u64 * 2 + 120).clamp(180, 450))
+            } else {
+                Duration::from_millis((rtt_ms as u64 + 25).clamp(45, 140))
+            };
             if now.duration_since(first_rx) >= max_wait {
                 self.in_flight.remove(&oldest_id);
                 self.next_expected_frame = oldest_id.wrapping_add(1);

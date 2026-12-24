@@ -41,7 +41,7 @@ use crate::{
 const UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
 const SPEEDTEST_MAGIC: &[u8; 4] = b"OTST";
 const SPEEDTEST_PROBES: u32 = 20;
-const SPEEDTEST_PAYLOAD_LEN: usize = 1360;
+const SPEEDTEST_PAYLOAD_LEN: usize = 1160;
 const SPEEDTEST_FLOOD_MS: u64 = 1200;
 const ST_OP_PING: u8 = 0;
 const ST_OP_PONG: u8 = 1;
@@ -658,6 +658,9 @@ pub fn start_kernel(
             }
             let mut bulk_tx_queue: std::collections::VecDeque<QueuedBulkPkt> =
                 std::collections::VecDeque::with_capacity(MAX_BULK_QUEUE);
+            let mut bulk_pacer_tokens: f64 = 12_000.0;
+            let mut bulk_pacer_last = Instant::now();
+            let mut bulk_pacer_next_at = Instant::now();
             let mut tx_scratch: Vec<u8> = Vec::with_capacity(2048);
             let mut relay_scratch: Vec<u8> = Vec::with_capacity(2048);
 
@@ -1000,38 +1003,76 @@ pub fn start_kernel(
                         }
                     }
 
-                    // Preemptive Stream/Bulk drainer: sends up to 8 packets per turn using
-                    // zero-allocation Frame::encode_into, then yields back to `select! { biased; }`
-                    // so Realtime input & incoming UDP packets preempt within < 0.05ms!
-                    _ = tokio::task::yield_now(), if !bulk_tx_queue.is_empty() => {
+                    // Preemptive token-bucket paced Stream/Bulk drainer:
+                    // - Smoothly paces WAN/Relay bursts (45 Mbps, 12 KB max burst) so home routers
+                    //   never tail-drop large 150-300 shard IDR keyframes!
+                    // - Keeps LAN blazing fast (256 Mbps, 48 KB burst) with near-zero latency.
+                    // - Uses biased `select!` so Realtime input & incoming UDP ALWAYS preempt < 0.05ms!
+                    _ = async {
                         let now = Instant::now();
-                        let mut cached_peer: Option<(String, SocketAddr, bool)> = None;
+                        if bulk_pacer_next_at > now {
+                            time::sleep_until(tokio::time::Instant::from_std(bulk_pacer_next_at)).await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                    }, if !bulk_tx_queue.is_empty() => {
+                        let now = Instant::now();
+                        // (peer_id, target_addr, is_relay, is_lan)
+                        let mut cached_peer: Option<(String, SocketAddr, bool, bool)> = None;
                         for _ in 0..16 {
-                            let Some(item) = bulk_tx_queue.pop_front() else {
+                            let Some(front) = bulk_tx_queue.front() else {
                                 break;
                             };
                             let target = match &cached_peer {
-                                Some((pid, addr, is_relay)) if pid == &item.dst_peer_id => {
-                                    Some((*addr, *is_relay))
+                                Some((pid, addr, is_relay, is_lan)) if pid == &front.dst_peer_id => {
+                                    Some((*addr, *is_relay, *is_lan))
                                 }
                                 _ => {
-                                    let route = select_route(&mut peers, &item.dst_peer_id, now);
+                                    let route = select_route(&mut peers, &front.dst_peer_id, now);
                                     let resolved = match &route {
-                                        ActiveRoute::Direct { addr, .. } => Some((*addr, false)),
+                                        ActiveRoute::Direct { addr, kind } => {
+                                            Some((*addr, false, *kind == ChannelKind::Lan))
+                                        }
                                         ActiveRoute::Relay { via_peer_id } => peers
                                             .get(via_peer_id)
                                             .and_then(|r| r.best_direct_path_readonly(now))
-                                            .map(|(a, _, _)| (a, true)),
+                                            .map(|(a, _, _)| (a, true, false)),
                                         ActiveRoute::Probing => None,
                                     };
-                                    if let Some((a, r)) = resolved {
-                                        cached_peer = Some((item.dst_peer_id.clone(), a, r));
+                                    if let Some((a, r, l)) = resolved {
+                                        cached_peer = Some((front.dst_peer_id.clone(), a, r, l));
                                     }
                                     resolved
                                 }
                             };
-                            let Some((addr, is_relay)) = target else {
+                            let Some((addr, is_relay, is_lan)) = target else {
+                                let _ = bulk_tx_queue.pop_front();
                                 continue;
+                            };
+
+                            let (rate_bps, max_burst) = if is_lan {
+                                (32_000_000.0_f64, 48_000.0_f64) // 256 Mbps on LAN
+                            } else {
+                                (5_625_000.0_f64, 12_000.0_f64) // 45 Mbps smooth pacing on WAN/Relay
+                            };
+                            let t_now = Instant::now();
+                            let elapsed = t_now.duration_since(bulk_pacer_last).as_secs_f64();
+                            bulk_pacer_last = t_now;
+                            bulk_pacer_tokens =
+                                (bulk_pacer_tokens + elapsed * rate_bps).min(max_burst);
+
+                            let est_wire = (front.payload.len() + if is_relay { 200 } else { 110 }) as f64;
+                            if bulk_pacer_tokens < est_wire {
+                                let deficit = est_wire - bulk_pacer_tokens;
+                                let wait_us = ((deficit / rate_bps) * 1_000_000.0)
+                                    .ceil()
+                                    .clamp(200.0, 2000.0) as u64;
+                                bulk_pacer_next_at = t_now + Duration::from_micros(wait_us);
+                                break;
+                            }
+
+                            let Some(item) = bulk_tx_queue.pop_front() else {
+                                break;
                             };
                             let (wire_flags, enc_buf): (u8, Option<Vec<u8>>) =
                                 if let Some(cipher) = peer_ciphers.get(&item.dst_peer_id) {
@@ -1076,6 +1117,7 @@ pub fn start_kernel(
                             } else {
                                 &tx_scratch
                             };
+                            bulk_pacer_tokens -= wire.len() as f64;
                             if send_udp_dual(&sock_v4, sock_v6.as_ref(), wire, addr).await {
                                 if let Some(l) = peers.get_mut(&item.dst_peer_id) {
                                     l.stats.record_tx(wire.len());

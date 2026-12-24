@@ -484,13 +484,13 @@ impl OneTableApp {
                             LinkMode::Probing => "探测中".to_string(),
                         };
                         (
-                            s.rtt_ms.unwrap_or(20),
+                            s.rtt_ms,
                             s.stats.tx_bps,
                             s.stats.rx_bps,
                             mode_lbl,
                         )
                     })
-                    .unwrap_or_else(|| (20, 0, 0, "连接中".to_string()));
+                    .unwrap_or_else(|| (None, 0, 0, "连接中".to_string()));
                 viewer.poll_tick(rtt, tx_bps, rx_bps, conn_mode);
             }
         }

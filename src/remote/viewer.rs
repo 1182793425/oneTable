@@ -36,7 +36,7 @@ pub enum ViewerCmd {
     },
     /// Update live network telemetry (RTT, upload/download speed, connection mode).
     SetNetStats {
-        rtt_ms: u32,
+        rtt_ms: Option<u32>,
         tx_bps: u64,
         rx_bps: u64,
         conn_mode: String,
@@ -1339,6 +1339,7 @@ mod win_view {
 
             let mut decoder: Option<MftHardwareDecoder> = None;
             let mut fec_rx = VideoFecReceiver::new();
+            let mut rtt_ms_opt: Option<u32> = None;
             let mut rtt_ms: u32 = 20;
             let mut tx_bps: u64 = 0;
             let mut rx_bps: u64 = 0;
@@ -1347,6 +1348,7 @@ mod win_view {
             let mut rx_shard_counter: u64 = 0;
             let mut dec_us_accum: u64 = 0;
             let mut dec_frames_accum: u32 = 0;
+            let mut consecutive_empty_decodes: u32 = 0;
             let mut idr_req_counter: u32 = 0;
             let mut h265_fallback_sent = false;
             let mut last_stat_at = Instant::now();
@@ -1464,33 +1466,56 @@ mod win_view {
                                             }
                                         }
                                         if let Some(ref mut dec) = decoder {
+                                            if frame.is_idr && consecutive_empty_decodes > 0 {
+                                                dec.flush();
+                                            }
                                             let dec_t0 = Instant::now();
-                                            if let Ok(frames) = dec.decode_frame(&frame.data) {
-                                                dec_us_accum += dec_t0.elapsed().as_micros() as u64;
-                                                for f in frames {
-                                                    fps_counter += 1;
-                                                    dec_frames_accum += 1;
-                                                    // Use negotiated un-padded dimensions (avoids 16px H.264
-                                                    // macroblock padding like 1088 distorting aspect ratio!).
-                                                    let disp_w = callbacks.params.width.min(f.width).max(16);
-                                                    let disp_h = callbacks.params.height.min(f.height).max(16);
-                                                    if let Some(fit) = renderer.present_nv12(
-                                                        &f.texture,
-                                                        f.subresource_idx,
-                                                        disp_w,
-                                                        disp_h,
-                                                    ) {
-                                                        if fit.left != callbacks.video_rect.left
-                                                            || fit.top != callbacks.video_rect.top
-                                                            || fit.right != callbacks.video_rect.right
-                                                            || fit.bottom != callbacks.video_rect.bottom
-                                                        {
-                                                            callbacks.video_rect = fit;
-                                                            callbacks.moved_or_sized = true;
+                                            match dec.decode_frame(&frame.data) {
+                                                Ok(frames) => {
+                                                    dec_us_accum += dec_t0.elapsed().as_micros() as u64;
+                                                    if frames.is_empty() {
+                                                        consecutive_empty_decodes += 1;
+                                                    } else {
+                                                        consecutive_empty_decodes = 0;
+                                                    }
+                                                    for f in frames {
+                                                        fps_counter += 1;
+                                                        dec_frames_accum += 1;
+                                                        // Use negotiated un-padded dimensions (avoids 16px H.264
+                                                        // macroblock padding like 1088 distorting aspect ratio!).
+                                                        let disp_w = callbacks.params.width.min(f.width).max(16);
+                                                        let disp_h = callbacks.params.height.min(f.height).max(16);
+                                                        if let Some(fit) = renderer.present_nv12(
+                                                            &f.texture,
+                                                            f.subresource_idx,
+                                                            disp_w,
+                                                            disp_h,
+                                                        ) {
+                                                            if fit.left != callbacks.video_rect.left
+                                                                || fit.top != callbacks.video_rect.top
+                                                                || fit.right != callbacks.video_rect.right
+                                                                || fit.bottom != callbacks.video_rect.bottom
+                                                            {
+                                                                callbacks.video_rect = fit;
+                                                                callbacks.moved_or_sized = true;
+                                                            }
                                                         }
                                                     }
                                                 }
+                                                Err(_) => {
+                                                    consecutive_empty_decodes += 1;
+                                                }
                                             }
+                                        }
+                                        // If MFT decoder stops producing frames despite receiving full frames,
+                                        // destroy & recreate it automatically (eliminates freeze requiring res switch!).
+                                        if consecutive_empty_decodes >= 6 {
+                                            logger::warn("remote", "硬解码器连续未输出画面，自动重建解码管线");
+                                            decoder = None;
+                                            consecutive_empty_decodes = 0;
+                                            fec_rx.reset_for_idr();
+                                            idr_req_counter += 1;
+                                            on_need_idr("decoder_stall");
                                         }
                                     }
                                     RecvAction::NeedIdr(reason) => {
@@ -1502,6 +1527,10 @@ mod win_view {
                         }
                         ViewerCmd::ResetFec => {
                             fec_rx.reset_for_idr();
+                            if let Some(ref mut dec) = decoder {
+                                dec.flush();
+                            }
+                            consecutive_empty_decodes = 0;
                         }
                         ViewerCmd::StreamInfo {
                             params,
@@ -1528,7 +1557,8 @@ mod win_view {
                             rx_bps: rx,
                             conn_mode: mode,
                         } => {
-                            rtt_ms = r;
+                            rtt_ms_opt = r;
+                            rtt_ms = r.unwrap_or(20);
                             tx_bps = tx;
                             rx_bps = rx;
                             conn_mode = mode;
@@ -1631,10 +1661,13 @@ mod win_view {
                     let _ = SetWindowTextW(hwnd, PCWSTR(tw.as_ptr()));
 
                     // Update right-aligned live telemetry directly on the top menu bar!
+                    let rtt_str = rtt_ms_opt
+                        .map(|m| format!("{m}ms"))
+                        .unwrap_or_else(|| "--ms".to_string());
                     callbacks.telemetry_text = format!(
-                        "{} · {}ms · ↑{}  ↓{} · {} FPS",
+                        "{} · {} · ↑{}  ↓{} · {} FPS",
                         conn_mode,
-                        rtt_ms,
+                        rtt_str,
                         fmt_speed_short(tx_bps),
                         fmt_speed_short(rx_bps),
                         fps,
