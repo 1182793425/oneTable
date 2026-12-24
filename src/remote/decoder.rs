@@ -78,6 +78,9 @@ mod win_dec {
                 let mft = activate_decoder_mft(codec)?;
                 if let Ok(attrs) = mft.GetAttributes() {
                     let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+                    // Critical for MSH264DecoderMFT / HEVC MFT: setting MF_LOW_LATENCY on
+                    // MFT attributes BEFORE SetInputType disables multi-frame reorder buffering!
+                    let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
                 }
 
                 let mgr_unk: windows::core::IUnknown = dxgi_mgr

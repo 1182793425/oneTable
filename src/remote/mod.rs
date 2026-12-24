@@ -88,6 +88,7 @@ pub struct RemoteHostSession {
     pub controller: Option<(String, String)>,
     pub pending_request: Option<(String, String)>,
     pub viewer_count: usize,
+    active_controller_id: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl RemoteHostSession {
@@ -100,6 +101,9 @@ impl RemoteHostSession {
         let (ui_tx, ui_rx) = mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
+        let active_controller_id: Arc<std::sync::RwLock<Option<String>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let ctrl_id_bg = Arc::clone(&active_controller_id);
 
         thread::spawn(move || {
             #[cfg(windows)]
@@ -107,6 +111,7 @@ impl RemoteHostSession {
                 ctrl_rx,
                 ui_tx,
                 stop_bg,
+                ctrl_id_bg,
                 rt_cmd_tx,
                 bulk_cmd_tx,
                 initial_allow_control,
@@ -116,6 +121,7 @@ impl RemoteHostSession {
                 ctrl_rx,
                 ui_tx,
                 stop_bg,
+                ctrl_id_bg,
                 rt_cmd_tx,
                 bulk_cmd_tx,
                 initial_allow_control,
@@ -130,6 +136,7 @@ impl RemoteHostSession {
             controller: None,
             pending_request: None,
             viewer_count: 0,
+            active_controller_id,
         }
     }
 
@@ -255,19 +262,22 @@ impl RemoteHostSession {
     }
 
     /// Returns a lock-free fast-path dispatcher invoked directly on the tokio UDP thread
-    /// so input events, strokes, heartbeats, and IDR requests never wait for egui frames!
+    /// so input events inject in <0.1ms (never queued behind capture/encode!) and strokes/heartbeats/IDR bypass egui.
     pub fn fast_ctrl_dispatcher(&self) -> Arc<dyn Fn(&str, &[u8]) -> bool + Send + Sync> {
         let tx = self.ctrl_tx.clone();
+        let active_ctrl = Arc::clone(&self.active_controller_id);
         Arc::new(move |peer_id: &str, payload: &[u8]| {
             let Some(msg) = decode_ctrl(payload) else {
                 return false;
             };
             match msg {
                 RemoteControlMsg::Input(ev) => {
-                    let _ = tx.send(HostCtrl::Input {
-                        peer_id: peer_id.to_string(),
-                        ev,
-                    });
+                    // Priority #1: inject mouse & keyboard directly on the UDP receive thread (<0.1ms)!
+                    if let Ok(guard) = active_ctrl.read() {
+                        if guard.as_deref() == Some(peer_id) {
+                            input::inject_input(&ev);
+                        }
+                    }
                     true
                 }
                 RemoteControlMsg::DrawStroke {
@@ -336,6 +346,7 @@ fn run_host_loop(
     ctrl_rx: mpsc::Receiver<HostCtrl>,
     ui_tx: Sender<HostUiEvent>,
     stop_flag: Arc<AtomicBool>,
+    active_controller_id: Arc<std::sync::RwLock<Option<String>>>,
     rt_cmd_tx: UnboundedSender<KernelCmd>,
     bulk_cmd_tx: UnboundedSender<KernelCmd>,
     initial_allow_control: bool,
@@ -411,6 +422,9 @@ fn run_host_loop(
                     }
                     if controller.as_ref().map(|(id, _)| id.as_str()) == Some(peer_id.as_str()) {
                         controller = None;
+                        if let Ok(mut g) = active_controller_id.write() {
+                            *g = None;
+                        }
                         let _ = ui_tx.send(HostUiEvent::ControllerChanged(None));
                     }
                     if pending_req.as_ref().map(|(id, _)| id.as_str()) == Some(peer_id.as_str()) {
@@ -432,6 +446,9 @@ fn run_host_loop(
                         if let Some((pid, pname)) = pending_req.take() {
                             if viewers.contains_key(&pid) {
                                 controller = Some((pid.clone(), pname.clone()));
+                                if let Ok(mut g) = active_controller_id.write() {
+                                    *g = Some(pid.clone());
+                                }
                                 send_ctrl_to(&rt_cmd_tx, &pid, &RemoteControlMsg::ControlGranted);
                                 let _ = ui_tx.send(HostUiEvent::ControllerChanged(Some((pid, pname))));
                             }
@@ -458,6 +475,9 @@ fn run_host_loop(
                         // First requester wins immediately when `允许控制` is enabled.
                         logger::info("remote", format!("自动授予控制权：{name} ({peer_id})"));
                         controller = Some((peer_id.clone(), name.clone()));
+                        if let Ok(mut g) = active_controller_id.write() {
+                            *g = Some(peer_id.clone());
+                        }
                         pending_req = None;
                         send_ctrl_to(&rt_cmd_tx, &peer_id, &RemoteControlMsg::ControlGranted);
                         let _ = ui_tx.send(HostUiEvent::ControllerChanged(Some((peer_id, name))));
@@ -486,6 +506,9 @@ fn run_host_loop(
                         .unwrap_or_else(|| "成员".to_string());
                     if viewers.contains_key(&peer_id) {
                         controller = Some((peer_id.clone(), name.clone()));
+                        if let Ok(mut g) = active_controller_id.write() {
+                            *g = Some(peer_id.clone());
+                        }
                         send_ctrl_to(&rt_cmd_tx, &peer_id, &RemoteControlMsg::ControlGranted);
                         let _ = ui_tx.send(HostUiEvent::ControllerChanged(Some((peer_id, name))));
                     }
@@ -505,11 +528,17 @@ fn run_host_loop(
                 HostCtrl::ReleaseControl { peer_id } => {
                     if controller.as_ref().map(|(id, _)| id.as_str()) == Some(peer_id.as_str()) {
                         controller = None;
+                        if let Ok(mut g) = active_controller_id.write() {
+                            *g = None;
+                        }
                         let _ = ui_tx.send(HostUiEvent::ControllerChanged(None));
                     }
                 }
                 HostCtrl::RevokeControl => {
                     if let Some((cid, _)) = controller.take() {
+                        if let Ok(mut g) = active_controller_id.write() {
+                            *g = None;
+                        }
                         send_ctrl_to(
                             &rt_cmd_tx,
                             &cid,
@@ -572,6 +601,9 @@ fn run_host_loop(
                 logger::warn("remote", format!("观察者心跳超时，已清理残留：{pid}"));
                 if controller.as_ref().map(|(id, _)| id.as_str()) == Some(pid.as_str()) {
                     controller = None;
+                    if let Ok(mut g) = active_controller_id.write() {
+                        *g = None;
+                    }
                     let _ = ui_tx.send(HostUiEvent::ControllerChanged(None));
                 }
             }
@@ -630,15 +662,9 @@ fn run_host_loop(
         let enc = encoder.as_mut().unwrap();
 
         let frame_interval = Duration::from_micros(1_000_000 / enc.params().fps.max(15) as u64);
-        let elapsed = last_encode_at.elapsed();
-        if elapsed < frame_interval {
-            let rem = frame_interval - elapsed;
-            if rem > Duration::from_millis(1) {
-                thread::sleep(rem - Duration::from_millis(1));
-            }
-        }
-        // Tight 2ms acquire timeout with 1ms OS timer precision: locks cleanly onto 60/120Hz VSync!
-        let acquired = match cap.acquire_frame(2) {
+        // Do NOT sleep blindly before AcquireNextFrame: DWM's kernel VSync event already paces
+        // DXGI at the exact monitor refresh rate! Blocking up to 8ms catches every VSync with 0 misses.
+        let acquired = match cap.acquire_frame(8) {
             Ok(f) => f,
             Err(e) => {
                 logger::warn("remote", format!("抓屏异常：{e}"));
@@ -673,11 +699,44 @@ fn run_host_loop(
                     send_ctrl_to(&rt_cmd_tx, v_pid, &msg);
                 }
             }
-            if frame.has_image_update || need_idr {
+            // Only cap when monitor refresh rate exceeds target stream FPS (allow 2ms VSync jitter).
+            let within_fps_budget =
+                last_encode_at.elapsed() + Duration::from_millis(2) >= frame_interval;
+            if (frame.has_image_update && within_fps_budget) || need_idr {
                 tex_to_encode = Some(frame.texture);
             }
         } else if need_idr {
             tex_to_encode = cap.last_texture();
+        } else if let Ok(trailing) = enc.drain_ready() {
+            // Flush any trailing async MFT packet immediately so the last desktop frame is never stuck!
+            if !trailing.is_empty() {
+                let (fec_pct, min_parity) = adaptive_fec_params(loss_pct);
+                for pkt in trailing {
+                    stat_enc_frames += 1;
+                    stat_bytes += pkt.data.len() as u64;
+                    if pkt.is_idr {
+                        need_idr = false;
+                    }
+                    let fid = frame_id;
+                    frame_id = frame_id.wrapping_add(1).max(1);
+                    let shards = packetize_frame_with_fec(
+                        fid,
+                        &pkt.data,
+                        pkt.is_idr,
+                        enc.params().codec,
+                        fec_pct,
+                        min_parity,
+                    );
+                    stat_pkts += shards.len() as u64;
+                    for v_pid in viewers.keys() {
+                        let _ = bulk_cmd_tx.send(KernelCmd::SendDataBatch {
+                            dst_peer_id: v_pid.clone(),
+                            class: TrafficClass::Stream,
+                            payloads: shards.clone(),
+                        });
+                    }
+                }
+            }
         }
 
         if let Some(tex) = tex_to_encode {

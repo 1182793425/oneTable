@@ -309,9 +309,8 @@ mod win_cap {
                         Ok(None)
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        // Brief 1ms yield without holding the D3D11 lock: prevents encoder
-                        // starvation on static screens while never missing a 60/120Hz VSync.
-                        thread::sleep(Duration::from_millis(1));
+                        // AcquireNextFrame(timeout_ms) already waited in the kernel for DWM VSync;
+                        // do NOT sleep again here or we will miss the next VSync!
                         Ok(None)
                     }
                     Err(e)

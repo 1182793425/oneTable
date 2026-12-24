@@ -450,10 +450,10 @@ mod win_enc {
                             .map_err(|e| format!("ProcessInput 失败：{e}"))?;
                     }
 
-                    // 3d. Ultra-fast non-blocking poll (up to ~2ms in 100us steps) so GPU outputs
-                    //     emit on the exact same VSync without ever deadlocking.
+                    // 3d. Wait for THIS frame's METransformHaveOutput (up to 12ms) so encoded
+                    //     frames are NEVER trapped inside the MFT waiting for the next screen change!
                     let poll_deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(2);
+                        std::time::Instant::now() + std::time::Duration::from_millis(12);
                     loop {
                         let mut got_output = false;
                         while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
@@ -467,13 +467,11 @@ mod win_enc {
                                 }
                             }
                         }
-                        if got_output
-                            || self.pending_need_input > 0
-                            || std::time::Instant::now() >= poll_deadline
-                        {
+                        if got_output || std::time::Instant::now() >= poll_deadline {
                             break;
                         }
-                        std::thread::sleep(std::time::Duration::from_micros(100));
+                        std::thread::yield_now();
+                        std::thread::sleep(std::time::Duration::from_micros(200));
                     }
                 } else {
                     self.mft
@@ -484,6 +482,26 @@ mod win_enc {
                     }
                 }
 
+                Ok(packets)
+            }
+        }
+
+        /// Non-blocking drain of any pending MFT output packets (prevents stale trailing frames).
+        pub fn drain_ready(&mut self) -> Result<Vec<EncodedPacket>, String> {
+            unsafe {
+                let mut packets = Vec::new();
+                if let Some(ev_gen) = self.event_gen.clone() {
+                    while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                        let t = ev.GetType().unwrap_or(0);
+                        if t == METransformNeedInput.0 as u32 {
+                            self.pending_need_input += 1;
+                        } else if t == METransformHaveOutput.0 as u32 {
+                            if let Some(pkt) = self.drain_one_output()? {
+                                packets.push(pkt);
+                            }
+                        }
+                    }
+                }
                 Ok(packets)
             }
         }

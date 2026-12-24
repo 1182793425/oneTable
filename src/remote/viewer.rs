@@ -157,7 +157,7 @@ mod win_view {
                 WindowsAndMessaging::{
                     AppendMenuW, CreateIconIndirect, CreateMenu, CreatePopupMenu, CreateWindowExW,
                     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-                    DrawMenuBar, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+                    DrawMenuBar, GetClientRect, GetWindowLongPtrW, GetWindowRect,
                     PeekMessageW, RegisterClassW, SetCursor, SetMenu, SetWindowLongPtrW,
                     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
                     GWLP_USERDATA, GWL_STYLE, HCURSOR, HICON, HMENU, HWND_TOP, ICONINFO,
