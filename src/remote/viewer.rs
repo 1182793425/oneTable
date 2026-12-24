@@ -1368,6 +1368,13 @@ mod win_view {
 
                 if let Some((rw, rh)) = callbacks.resized.take() {
                     renderer.resize(rw, rh);
+                    callbacks.video_rect = compute_fit_rect(
+                        callbacks.params.width,
+                        callbacks.params.height,
+                        renderer.dst_w,
+                        renderer.dst_h,
+                    );
+                    callbacks.moved_or_sized = true;
                 }
 
                 if callbacks.toggle_fullscreen {
@@ -1463,11 +1470,15 @@ mod win_view {
                                                 for f in frames {
                                                     fps_counter += 1;
                                                     dec_frames_accum += 1;
+                                                    // Use negotiated un-padded dimensions (avoids 16px H.264
+                                                    // macroblock padding like 1088 distorting aspect ratio!).
+                                                    let disp_w = callbacks.params.width.min(f.width).max(16);
+                                                    let disp_h = callbacks.params.height.min(f.height).max(16);
                                                     if let Some(fit) = renderer.present_nv12(
                                                         &f.texture,
                                                         f.subresource_idx,
-                                                        f.width,
-                                                        f.height,
+                                                        disp_w,
+                                                        disp_h,
                                                     ) {
                                                         if fit.left != callbacks.video_rect.left
                                                             || fit.top != callbacks.video_rect.top
@@ -1502,6 +1513,13 @@ mod win_view {
                                 callbacks.host_max_w = host_max_w;
                                 callbacks.host_max_h = host_max_h;
                             }
+                            callbacks.video_rect = compute_fit_rect(
+                                callbacks.params.width,
+                                callbacks.params.height,
+                                renderer.dst_w,
+                                renderer.dst_h,
+                            );
+                            callbacks.moved_or_sized = true;
                             callbacks.menu_dirty = true;
                         }
                         ViewerCmd::SetNetStats {

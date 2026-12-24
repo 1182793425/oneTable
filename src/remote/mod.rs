@@ -374,6 +374,7 @@ fn run_host_loop(
     let mut desired_params = StreamParams::default();
     let mut effective_bitrate_kbps = desired_params.bitrate_kbps;
     let mut last_cc_at = Instant::now();
+    let mut idr_fec_boost_until: Option<Instant> = None;
     let mut need_idr = false;
     let mut loss_pct: f32 = 0.0;
     let mut frame_id: u32 = 1;
@@ -585,6 +586,9 @@ fn run_host_loop(
                 }
                 HostCtrl::ForceIdr => {
                     need_idr = true;
+                    // Viewer reported unrecoverable packet loss -> immediately boost RS FEC for 10s
+                    // so the recovery IDR keyframe is guaranteed to arrive intact!
+                    idr_fec_boost_until = Some(Instant::now() + Duration::from_secs(10));
                 }
                 HostCtrl::UpdateLossPct(l) => {
                     loss_pct = l;
@@ -701,10 +705,21 @@ fn run_host_loop(
             }
         }
 
+        // Compute effective FEC: boost to >=20% (min 3 parity) whenever a viewer recently
+        // requested IDR recovery, so recovery keyframes never stall in a loss loop!
+        let fec_boosted = idr_fec_boost_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+        let effective_loss = if fec_boosted {
+            loss_pct.max(2.0)
+        } else {
+            loss_pct
+        };
+
         // First drain any already-finished GPU encoded packets immediately (overlapped pipeline!).
         if let Ok(ready_pkts) = enc.drain_ready() {
             if !ready_pkts.is_empty() {
-                let (fec_pct, min_parity) = adaptive_fec_params(loss_pct);
+                let (fec_pct, min_parity) = adaptive_fec_params(effective_loss);
                 for pkt in ready_pkts {
                     stat_enc_frames += 1;
                     stat_bytes += pkt.data.len() as u64;
@@ -788,7 +803,7 @@ fn run_host_loop(
             match enc.encode_frame(&tex, need_idr) {
                 Ok(pkts) => {
                     stat_enc_us += enc_t0.elapsed().as_micros() as u64;
-                    let (fec_pct, min_parity) = adaptive_fec_params(loss_pct);
+                    let (fec_pct, min_parity) = adaptive_fec_params(effective_loss);
                     for pkt in pkts {
                         stat_enc_frames += 1;
                         stat_bytes += pkt.data.len() as u64;

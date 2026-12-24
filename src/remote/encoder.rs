@@ -121,9 +121,13 @@ mod win_enc {
                 MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
                     .map_err(|e| format!("MFStartup 失败：{e}"))?;
 
-                // Align output dimensions to even pixels (required by NV12 & H.264/H.265).
-                params.width = (params.width.min(src_w) & !1).max(320);
-                params.height = (params.height.min(src_h) & !1).max(180);
+                // Scale proportionally to fit inside requested bounds while STRICTLY preserving
+                // the host monitor's native aspect ratio (e.g. 16:10, 3:2, 21:9 NEVER squished to 16:9!).
+                let scale = (params.width.max(320) as f64 / src_w.max(1) as f64)
+                    .min(params.height.max(180) as f64 / src_h.max(1) as f64)
+                    .min(1.0);
+                params.width = (((src_w as f64 * scale).round() as u32) & !1).max(320);
+                params.height = (((src_h as f64 * scale).round() as u32) & !1).max(180);
                 params.fps = params.fps.clamp(15, 144);
                 params.bitrate_kbps = params.bitrate_kbps.clamp(1000, 100_000);
 

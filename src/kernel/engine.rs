@@ -647,7 +647,9 @@ pub fn start_kernel(
             let mut next_msg_id: u32 = 1;
 
             // Preemptive outbound pacing queue for Stream/Bulk shards + reusable zero-alloc buffers.
-            const MAX_BULK_QUEUE: usize = 256;
+            // 1024-packet capacity guarantees large IDR keyframes (200-400 shards) are NEVER amputated
+            // mid-frame while still bounding worst-case bufferbloat!
+            const MAX_BULK_QUEUE: usize = 1024;
             struct QueuedBulkPkt {
                 dst_peer_id: String,
                 class: TrafficClass,
@@ -1004,7 +1006,7 @@ pub fn start_kernel(
                     _ = tokio::task::yield_now(), if !bulk_tx_queue.is_empty() => {
                         let now = Instant::now();
                         let mut cached_peer: Option<(String, SocketAddr, bool)> = None;
-                        for _ in 0..8 {
+                        for _ in 0..16 {
                             let Some(item) = bulk_tx_queue.pop_front() else {
                                 break;
                             };
