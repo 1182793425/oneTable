@@ -37,7 +37,7 @@ pub const VLAN_ADAPTER_NAME: &str = "oneTable";
 pub const VLAN_FIREWALL_RULE: &str = "oneTable VLAN Allow";
 pub const VLAN_MTU: u32 = 1240;
 pub const TCP_MSS_LIMIT: u16 = 1200;
-const WINTUN_DL_URL: &str = "https://121.36.250.174:8080/dl/wintun.dll";
+const WINTUN_ZIP_URL: &str = "https://www.wintun.net/builds/wintun-0.14.1.zip";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -286,26 +286,45 @@ fn ensure_wintun_dll() -> Result<PathBuf, String> {
         return Ok(dll);
     }
 
-    logger::info("vlan", "未找到 wintun.dll，正在从服务器下载…");
+    logger::info("vlan", "未找到 wintun.dll，正在从官方源下载…");
+    let zip_path = dir.join("wintun_tmp.zip");
+    let extract_dir = dir.join("wintun_tmp_dir");
     let out = hidden_cmd("curl.exe")
         .args([
             "-fsSL",
-            "-k",
             "--max-time",
-            "30",
+            "45",
             "-o",
-            &dll.to_string_lossy(),
-            WINTUN_DL_URL,
+            &zip_path.to_string_lossy(),
+            WINTUN_ZIP_URL,
         ])
         .output()
         .map_err(|_| "未找到 wintun.dll，且无法调用 curl.exe 下载".to_string())?;
 
-    if out.status.success() && dll.exists() {
-        logger::info("vlan", "wintun.dll 下载完成");
+    if !out.status.success() || !zip_path.exists() {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err("下载官方 wintun 驱动包失败，请手动放入 wintun.dll 到程序同目录".to_string());
+    }
+
+    let ps = format!(
+        "Expand-Archive -Path '{}' -DestinationPath '{}' -Force; \
+         Copy-Item -Path '{}\\wintun\\bin\\amd64\\wintun.dll' -Destination '{}' -Force",
+        zip_path.to_string_lossy().replace('\'', "''"),
+        extract_dir.to_string_lossy().replace('\'', "''"),
+        extract_dir.to_string_lossy().replace('\'', "''"),
+        dll.to_string_lossy().replace('\'', "''"),
+    );
+    let _ = hidden_cmd("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output();
+    let _ = std::fs::remove_file(&zip_path);
+    let _ = std::fs::remove_dir_all(&extract_dir);
+
+    if dll.exists() {
+        logger::info("vlan", "wintun.dll 下载并解压完成");
         Ok(dll)
     } else {
-        let _ = std::fs::remove_file(&dll);
-        Err("下载 wintun.dll 失败，请手动放入程序同目录".to_string())
+        Err("解压 wintun.dll 失败，请手动放入程序同目录".to_string())
     }
 }
 

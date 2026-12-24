@@ -476,9 +476,9 @@ async fn gather_candidates_async(
 
     // Fire RFC 5389 STUN requests concurrently on the SAME UDP socket so mapped ports are exact!
     let servers = [
-        "121.36.250.174:8090",
         "stun.miwifi.com:3478",
         "stun.chat.bilibili.com:3478",
+        "stun.qq.com:3478",
     ];
     let now_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -218,7 +218,7 @@ impl OneTableApp {
         Self {
             nickname: config.nickname.clone(),
             server_url: config.server_url.clone(),
-            server_access_key: config.server_access_key.clone(),
+            server_access_key: String::new(), // Strictly write-only; never populated from disk!
             config,
             page: Page::Home,
             room_name: String::new(),
@@ -659,6 +659,10 @@ impl OneTableApp {
             let _ = prev.cmd_tx.send(SignalCmd::LeaveAndClose);
         }
 
+        if self.config.server_url.trim().is_empty() {
+            self.set_status("请先在右上角「设置」中填写信令服务器地址", true);
+            return;
+        }
         let local_key = LocalIdentityKey::generate();
         let pub_hex = local_key.public_key_str().to_string();
         self.pending_local_key = Some(local_key);
@@ -668,7 +672,7 @@ impl OneTableApp {
         self.set_status("正在连接信令服务器…", false);
         self.signal = Some(signal::connect_and_enter(
             self.config.server_url.clone(),
-            self.config.server_access_key.clone(),
+            self.config.get_access_key(),
             nick,
             pub_hex,
             action,
@@ -1603,9 +1607,14 @@ impl OneTableApp {
     fn refresh_lobby(&mut self, ctx: &egui::Context) {
         self.lobby_loading = true;
         self.set_status("正在刷新房间大厅…", false);
+        if self.config.server_url.trim().is_empty() {
+            self.lobby_loading = false;
+            self.set_status("请先在右上角「设置」中填写信令服务器地址", true);
+            return;
+        }
         self.lobby_rx = Some(signal::fetch_rooms(
             self.config.server_url.clone(),
-            self.config.server_access_key.clone(),
+            self.config.get_access_key(),
             ctx.clone(),
         ));
     }
@@ -1690,7 +1699,7 @@ impl OneTableApp {
                         {
                             if self.page == Page::Settings {
                                 self.server_url = self.config.server_url.clone();
-                                self.server_access_key = self.config.server_access_key.clone();
+                                self.server_access_key.clear();
                             }
                             self.connecting = false;
                             self.page = Page::Home;
@@ -1701,7 +1710,7 @@ impl OneTableApp {
                             && ui.add_sized([46.0, 22.0], egui::Button::new("设置")).clicked()
                         {
                             self.server_url = self.config.server_url.clone();
-                            self.server_access_key = self.config.server_access_key.clone();
+                            self.server_access_key.clear();
                             self.page = Page::Settings;
                             Self::resize_viewport(ctx, SETTINGS_SIZE);
                         }
@@ -3614,12 +3623,17 @@ impl OneTableApp {
                                     ui,
                                     &mut self.server_url,
                                     inner_w,
-                                    crate::config::DEFAULT_SERVER_URL,
+                                    "例如 http://your-server:8090",
                                     false,
                                 );
                             },
                         );
                         ui.add_space(6.0);
+                        let ak_hint = if self.config.has_access_key() {
+                            "访问口令已加密保存（不可查看，输入新值可覆盖）"
+                        } else {
+                            "输入访问口令（可选，保存后加密且不可查看）"
+                        };
                         ui.allocate_ui_with_layout(
                             egui::vec2(inner_w, ROW_H),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -3628,7 +3642,7 @@ impl OneTableApp {
                                     ui,
                                     &mut self.server_access_key,
                                     inner_w,
-                                    "访问口令（可选，对应服务端 SIGNALBOX_ACCESS_KEY）",
+                                    ak_hint,
                                     true,
                                 );
                             },
@@ -3649,19 +3663,32 @@ impl OneTableApp {
                                     } else {
                                         self.server_url = trimmed.clone();
                                         self.config.server_url = trimmed;
-                                        self.config.server_access_key =
-                                            self.server_access_key.trim().to_string();
+                                        let new_ak = self.server_access_key.trim().to_string();
+                                        if !new_ak.is_empty() {
+                                            self.config.set_access_key(&new_ak);
+                                        }
+                                        // Immediately clear write-only buffer so it can never be viewed!
+                                        self.server_access_key.clear();
                                         self.config.save();
-                                        self.set_status("已保存设置", false);
+                                        self.set_status("已保存设置（访问口令已本地加密）", false);
                                         self.page = Page::Home;
                                     }
                                 }
+                                let clear_lbl = if self.config.has_access_key() {
+                                    "清除已存口令"
+                                } else {
+                                    "清空输入"
+                                };
                                 if ui
-                                    .add_sized([half_w, ROW_H], egui::Button::new("恢复默认"))
+                                    .add_sized([half_w, ROW_H], egui::Button::new(clear_lbl))
                                     .clicked()
                                 {
-                                    self.server_url = crate::config::DEFAULT_SERVER_URL.to_string();
                                     self.server_access_key.clear();
+                                    if self.config.has_access_key() {
+                                        self.config.clear_access_key();
+                                        self.config.save();
+                                        self.set_status("已清除本地保存的访问口令", false);
+                                    }
                                 }
                             },
                         );

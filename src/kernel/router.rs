@@ -402,7 +402,7 @@ mod tests {
         let mut peer = PeerLink::new("B".to_string());
         let lan: SocketAddr = "192.168.1.5:50000".parse().unwrap();
         let v6: SocketAddr = "[240e:3b0::1]:50000".parse().unwrap();
-        let p2p: SocketAddr = "121.36.250.1:50000".parse().unwrap();
+        let p2p: SocketAddr = "198.51.100.1:50000".parse().unwrap();
 
         peer.record_direct_pong(p2p, Some(12.0), now);
         assert_eq!(peer.best_direct_path(now).unwrap().1, ChannelKind::P2p);
@@ -418,8 +418,8 @@ mod tests {
     fn ewma_smooths_jitter_and_hysteresis_prevents_flap() {
         let now = Instant::now();
         let mut peer = PeerLink::new("B".to_string());
-        let a: SocketAddr = "121.36.1.2:40001".parse().unwrap();
-        let b: SocketAddr = "121.36.1.3:40002".parse().unwrap();
+        let a: SocketAddr = "198.51.100.2:40001".parse().unwrap();
+        let b: SocketAddr = "198.51.100.3:40002".parse().unwrap();
 
         peer.record_direct_pong(a, Some(20.0), now);
         peer.record_direct_pong(a, Some(20.0), now);
@@ -440,11 +440,11 @@ mod tests {
         let mut peers = HashMap::new();
 
         let mut b = PeerLink::new("B".to_string());
-        b.record_direct_pong("121.36.1.2:40002".parse().unwrap(), Some(10.0), now);
+        b.record_direct_pong("198.51.100.2:40002".parse().unwrap(), Some(10.0), now);
         b.allow_relay = true;
 
         let mut c = PeerLink::new("C".to_string());
-        c.record_direct_pong("121.36.1.3:40003".parse().unwrap(), Some(25.0), now);
+        c.record_direct_pong("198.51.100.3:40003".parse().unwrap(), Some(25.0), now);
         c.allow_relay = true;
 
         peers.insert("B".to_string(), b);

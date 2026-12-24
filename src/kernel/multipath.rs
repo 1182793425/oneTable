@@ -218,7 +218,7 @@ mod tests {
         peers.insert("C".to_string(), c);
 
         let mut b = PeerLink::new("B".to_string());
-        b.record_direct_pong("121.36.1.2:40000".parse().unwrap(), Some(12.0), now);
+        b.record_direct_pong("198.51.100.2:40000".parse().unwrap(), Some(12.0), now);
         b.allow_relay = true;
         peers.insert("B".to_string(), b);
 
