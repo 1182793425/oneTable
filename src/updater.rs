@@ -1,4 +1,5 @@
-//! Lightweight self-updater using built-in Windows `curl.exe` and `cmd.exe` (zero extra crates).
+//! Lightweight self-updater backed by GitHub Releases API using built-in Windows `curl.exe`
+//! and `cmd.exe` (zero extra crates).
 
 use std::{
     process::Command,
@@ -15,23 +16,33 @@ use serde::Deserialize;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const VERSION_URL: &str = "https://121.36.250.174:8080/dl/version.json";
-pub const DEFAULT_DOWNLOAD_URL: &str = "https://121.36.250.174:8080/dl/onetable.exe";
+pub const GITHUB_REPO: &str = "1182793425/oneTable";
+pub const VERSION_URL: &str =
+    "https://api.github.com/repos/1182793425/oneTable/releases/latest";
+pub const DEFAULT_DOWNLOAD_URL: &str =
+    "https://github.com/1182793425/oneTable/releases/latest/download/onetable.exe";
 pub const LOCAL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub fn local_build_ts() -> u64 {
-    env!("ONETABLE_BUILD_TS").parse().unwrap_or(0)
-}
-
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RemoteVersionInfo {
     pub version: String,
-    #[serde(default)]
-    pub build_ts: u64,
-    #[serde(default)]
     pub notes: String,
-    #[serde(default)]
     pub download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -54,33 +65,89 @@ fn hidden_cmd(program: &str) -> Command {
     cmd
 }
 
+/// Parses a semver-like tag (`v0.2.1`, `0.2.1`, `v1.0.0-rc.1`) into `(major, minor, patch)`.
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    let core = s.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(remote: &str, local: &str) -> bool {
+    match (parse_semver(remote), parse_semver(local)) {
+        (Some(r), Some(l)) => r > l,
+        _ => remote.trim().trim_start_matches(['v', 'V'])
+            != local.trim().trim_start_matches(['v', 'V']),
+    }
+}
+
+fn parse_github_release(json: &[u8]) -> Result<RemoteVersionInfo, String> {
+    let rel: GitHubRelease =
+        serde_json::from_slice(json).map_err(|_| "GitHub Release 响应格式无效".to_string())?;
+
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("onetable.exe"))
+        .or_else(|| {
+            rel.assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        });
+
+    let Some(asset) = asset else {
+        return Err("最新 GitHub Release 未包含 exe 安装包".to_string());
+    };
+
+    let version = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    Ok(RemoteVersionInfo {
+        version,
+        notes: rel.body.trim().to_string(),
+        download_url: asset.browser_download_url.clone(),
+    })
+}
+
 pub fn check_update(ctx: egui::Context) -> UpdateHandle {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let out = hidden_cmd("curl.exe")
-            .args(["-fsSL", "-k", "--max-time", "8", VERSION_URL])
+            .args([
+                "-fsSL",
+                "--max-time",
+                "12",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: oneTable-updater",
+                VERSION_URL,
+            ])
             .output();
 
         match out {
-            Ok(o) if o.status.success() => match serde_json::from_slice::<RemoteVersionInfo>(&o.stdout) {
+            Ok(o) if o.status.success() => match parse_github_release(&o.stdout) {
                 Ok(info) => {
-                    let local_ts = local_build_ts();
-                    let is_newer = info.build_ts > local_ts
-                        || (info.build_ts == 0 && info.version != LOCAL_VERSION);
-                    if is_newer {
+                    if is_newer_version(&info.version, LOCAL_VERSION) {
                         let _ = tx.send(UpdateEvent::Available(info));
                     } else {
                         let _ = tx.send(UpdateEvent::UpToDate);
                     }
                 }
-                Err(_) => {
-                    let _ = tx.send(UpdateEvent::Error("更新信息格式无效".to_string()));
+                Err(msg) => {
+                    let _ = tx.send(UpdateEvent::Error(msg));
                 }
             },
             Ok(o) => {
                 let msg = String::from_utf8_lossy(&o.stderr);
-                let brief = msg.lines().next().unwrap_or("服务器无响应").trim();
-                let _ = tx.send(UpdateEvent::Error(format!("检查失败：{brief}")));
+                let brief = msg.lines().next().unwrap_or("GitHub 无响应").trim();
+                let friendly = if brief.contains("404") {
+                    format!("仓库 {GITHUB_REPO} 暂无 GitHub Release 版本")
+                } else {
+                    format!("检查更新失败：{brief}")
+                };
+                let _ = tx.send(UpdateEvent::Error(friendly));
             }
             Err(_) => {
                 let _ = tx.send(UpdateEvent::Error("无法调用 curl.exe 检查更新".to_string()));
@@ -118,9 +185,10 @@ pub fn download_and_install(url: String, ctx: egui::Context) -> UpdateHandle {
         let out = hidden_cmd("curl.exe")
             .args([
                 "-fSL",
-                "-k",
                 "--max-time",
-                "120",
+                "180",
+                "-H",
+                "User-Agent: oneTable-updater",
                 "-o",
                 &tmp_exe.to_string_lossy(),
                 target_url,
@@ -154,7 +222,13 @@ pub fn download_and_install(url: String, ctx: egui::Context) -> UpdateHandle {
                     let _ = tx.send(UpdateEvent::Error("无法写入更新脚本".to_string()));
                 }
             }
-            _ => {
+            Ok(o) => {
+                let _ = std::fs::remove_file(&tmp_exe);
+                let msg = String::from_utf8_lossy(&o.stderr);
+                let brief = msg.lines().next().unwrap_or("下载失败").trim();
+                let _ = tx.send(UpdateEvent::Error(format!("下载更新失败：{brief}")));
+            }
+            Err(_) => {
                 let _ = tx.send(UpdateEvent::Error("下载更新失败，请稍后重试".to_string()));
             }
         }
@@ -162,4 +236,53 @@ pub fn download_and_install(url: String, ctx: egui::Context) -> UpdateHandle {
     });
 
     UpdateHandle { rx }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_tags() {
+        assert!(is_newer_version("v0.2.1", "0.2.0"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("v0.2.0", "0.2.0"));
+        assert!(!is_newer_version("0.1.9", "0.2.0"));
+        assert!(is_newer_version("v0.3.0-rc.1", "0.2.9"));
+    }
+
+    #[test]
+    fn parses_github_release_with_exe_asset() {
+        let sample = br#"{
+            "tag_name": "v0.2.1",
+            "body": "Fix VLAN firewall rule",
+            "assets": [
+                {
+                    "name": "checksums.txt",
+                    "browser_download_url": "https://example.com/checksums.txt"
+                },
+                {
+                    "name": "onetable.exe",
+                    "browser_download_url": "https://github.com/1182793425/oneTable/releases/download/v0.2.1/onetable.exe"
+                }
+            ]
+        }"#;
+        let info = parse_github_release(sample).expect("should parse");
+        assert_eq!(info.version, "0.2.1");
+        assert_eq!(info.notes, "Fix VLAN firewall rule");
+        assert_eq!(
+            info.download_url,
+            "https://github.com/1182793425/oneTable/releases/download/v0.2.1/onetable.exe"
+        );
+    }
+
+    #[test]
+    fn rejects_release_without_exe_asset() {
+        let sample = br#"{
+            "tag_name": "v0.2.1",
+            "body": "Source only",
+            "assets": []
+        }"#;
+        assert!(parse_github_release(sample).is_err());
+    }
 }
