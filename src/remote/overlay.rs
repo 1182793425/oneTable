@@ -51,11 +51,13 @@ impl OverlayHandle {
 }
 
 /// Spawns a click-through transparent annotation overlay covering the primary monitor (for host).
+/// Sets `WDA_EXCLUDEFROMCAPTURE` so the host sees all fading strokes on their physical monitor
+/// while DXGI Desktop Duplication captures a 100% clean desktop without double strokes!
 pub fn spawn_host_overlay() -> OverlayHandle {
     let (tx, rx) = mpsc::channel();
     #[cfg(windows)]
     {
-        std::thread::spawn(move || win_ov::run_overlay_thread(None, rx));
+        std::thread::spawn(move || win_ov::run_overlay_thread(None, true, rx));
     }
     #[cfg(not(windows))]
     {
@@ -69,7 +71,7 @@ pub fn spawn_rect_overlay(x: i32, y: i32, w: i32, h: i32) -> OverlayHandle {
     let (tx, rx) = mpsc::channel();
     #[cfg(windows)]
     {
-        std::thread::spawn(move || win_ov::run_overlay_thread(Some((x, y, w, h)), rx));
+        std::thread::spawn(move || win_ov::run_overlay_thread(Some((x, y, w, h)), false, rx));
     }
     #[cfg(not(windows))]
     {
@@ -99,10 +101,11 @@ mod win_ov {
             System::LibraryLoader::GetModuleHandleW,
             UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
-                PeekMessageW, RegisterClassW, ShowWindow, UpdateLayeredWindow, HWND_TOPMOST, MSG,
-                PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW,
+                PeekMessageW, RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+                UpdateLayeredWindow, HWND_TOPMOST, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+                SWP_NOACTIVATE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW,
                 WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_EX_TRANSPARENT, WS_POPUP, SetWindowPos, SWP_NOACTIVATE,
+                WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     };
@@ -249,7 +252,11 @@ mod win_ov {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    pub fn run_overlay_thread(initial_rect: Option<(i32, i32, i32, i32)>, rx: Receiver<OverlayCmd>) {
+    pub fn run_overlay_thread(
+        initial_rect: Option<(i32, i32, i32, i32)>,
+        exclude_from_capture: bool,
+        rx: Receiver<OverlayCmd>,
+    ) {
         unsafe {
             let Ok(hinst) = GetModuleHandleW(None) else {
                 return;
@@ -292,6 +299,11 @@ mod win_ov {
                 return;
             };
 
+            if exclude_from_capture {
+                // Exclude host's annotation overlay from DXGI Desktop Duplication at DWM level
+                // so viewers never see duplicate baked-in strokes in the video stream!
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let mut dib = match DibSurface::new(ow, oh) {
                 Some(d) => d,

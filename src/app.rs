@@ -20,8 +20,8 @@ use crate::{
     logger,
     notify::{NotificationCenter, NotifyKind},
     remote::{
-        proto::{decode_ctrl, StreamParams, VideoCodec, REMOTE_CTRL_MAGIC, REMOTE_VIDEO_MAGIC},
-        HostUiEvent, RemoteHostSession, RemoteViewerSession, ViewerControlState,
+        proto::{decode_ctrl, StreamParams, REMOTE_CTRL_MAGIC, REMOTE_VIDEO_MAGIC},
+        HostUiEvent, RemoteHostSession, RemoteViewerSession,
     },
     signal::{
         self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle,
@@ -333,9 +333,15 @@ impl OneTableApp {
         if let Some(old) = self.remote_viewer.take() {
             old.stop();
         }
+        let my_name = self
+            .active_room
+            .as_ref()
+            .map(|r| r.self_peer.identity.display_name.clone())
+            .unwrap_or_else(|| self.nickname.clone());
         let viewer = RemoteViewerSession::start(
             peer_id,
             peer_name.clone(),
+            my_name,
             self.remote_params.clone(),
             p2p.rt_cmd_tx.clone(),
         );
@@ -2604,224 +2610,7 @@ impl OneTableApp {
                     }
                 }
 
-                if let Some(viewer) = &mut self.remote_viewer {
-                    let mut changed = false;
-                    let mut stop_now = false;
-                    let mut toggle_fs = false;
-                    let mut req_ctrl = false;
-                    let mut rel_ctrl = false;
-                    let mut pen_changed = false;
-                    let mut pen_en = viewer.pen_enabled;
-                    let mut pen_color = viewer.pen_color;
-                    let mut pen_ttl = viewer.pen_ttl_ms;
-                    let cstate = viewer.control_state;
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(244, 244, 245))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("查看：{}", viewer.host_name))
-                                        .size(11.5)
-                                        .strong(),
-                                );
-                                match cstate {
-                                    ViewerControlState::ViewOnly => {
-                                        if ui.add(egui::Button::new("请求控制").small()).clicked() {
-                                            req_ctrl = true;
-                                        }
-                                    }
-                                    ViewerControlState::Requesting => {
-                                        let _ = ui.add_enabled(
-                                            false,
-                                            egui::Button::new("等待同意…").small(),
-                                        );
-                                    }
-                                    ViewerControlState::Controlling => {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("取消控制").color(
-                                                        egui::Color32::from_rgb(217, 119, 6),
-                                                    ),
-                                                )
-                                                .small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            rel_ctrl = true;
-                                        }
-                                    }
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(if pen_en {
-                                                "画笔：开"
-                                            } else {
-                                                "画笔"
-                                            })
-                                            .color(if pen_en {
-                                                egui::Color32::from_rgb(220, 38, 38)
-                                            } else {
-                                                egui::Color32::from_rgb(63, 63, 70)
-                                            }),
-                                        )
-                                        .small(),
-                                    )
-                                    .on_hover_text("开启后可在远程画面上画线，被控方与所有查看者同步可见并自动渐变消失")
-                                    .clicked()
-                                {
-                                    pen_en = !pen_en;
-                                    pen_changed = true;
-                                }
-                                egui::ComboBox::from_id_salt("rc_pen_ttl")
-                                    .width(48.0)
-                                    .selected_text(format!("{}s", pen_ttl / 1000))
-                                    .show_ui(ui, |ui| {
-                                        for sec in [2u32, 3, 5, 8] {
-                                            if ui
-                                                .selectable_label(
-                                                    pen_ttl == sec * 1000,
-                                                    format!("{sec} 秒"),
-                                                )
-                                                .clicked()
-                                            {
-                                                pen_ttl = sec * 1000;
-                                                pen_changed = true;
-                                            }
-                                        }
-                                    });
-                                egui::ComboBox::from_id_salt("rc_pen_color")
-                                    .width(44.0)
-                                    .selected_text(match pen_color {
-                                        [239, 68, 68] => "红",
-                                        [234, 179, 8] => "黄",
-                                        [34, 197, 94] => "绿",
-                                        _ => "蓝",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        for (rgb, lbl) in [
-                                            ([239u8, 68, 68], "红"),
-                                            ([234, 179, 8], "黄"),
-                                            ([34, 197, 94], "绿"),
-                                            ([59, 130, 246], "蓝"),
-                                        ] {
-                                            if ui.selectable_label(pen_color == rgb, lbl).clicked() {
-                                                pen_color = rgb;
-                                                pen_changed = true;
-                                            }
-                                        }
-                                    });
-                                egui::ComboBox::from_id_salt("rc_res")
-                                    .width(62.0)
-                                    .selected_text(format!("{}p", self.remote_params.height))
-                                    .show_ui(ui, |ui| {
-                                        for (w, h, lbl) in [
-                                            (1280, 720, "720p"),
-                                            (1920, 1080, "1080p"),
-                                            (2560, 1440, "1440p"),
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    self.remote_params.height == h,
-                                                    lbl,
-                                                )
-                                                .clicked()
-                                            {
-                                                self.remote_params.width = w;
-                                                self.remote_params.height = h;
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                egui::ComboBox::from_id_salt("rc_fps")
-                                    .width(52.0)
-                                    .selected_text(format!("{}fps", self.remote_params.fps))
-                                    .show_ui(ui, |ui| {
-                                        for f in [30u32, 60, 120] {
-                                            if ui
-                                                .selectable_label(
-                                                    self.remote_params.fps == f,
-                                                    format!("{f}fps"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.remote_params.fps = f;
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                egui::ComboBox::from_id_salt("rc_br")
-                                    .width(56.0)
-                                    .selected_text(format!(
-                                        "{}M",
-                                        self.remote_params.bitrate_kbps / 1000
-                                    ))
-                                    .show_ui(ui, |ui| {
-                                        for mbps in [8u32, 15, 30, 50] {
-                                            if ui
-                                                .selectable_label(
-                                                    self.remote_params.bitrate_kbps == mbps * 1000,
-                                                    format!("{mbps} Mbps"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.remote_params.bitrate_kbps = mbps * 1000;
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                egui::ComboBox::from_id_salt("rc_codec")
-                                    .width(56.0)
-                                    .selected_text(self.remote_params.codec.label())
-                                    .show_ui(ui, |ui| {
-                                        for c in [VideoCodec::H264, VideoCodec::H265] {
-                                            if ui
-                                                .selectable_label(
-                                                    self.remote_params.codec == c,
-                                                    c.label(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.remote_params.codec = c;
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                if ui.add(egui::Button::new("全屏").small()).clicked() {
-                                    toggle_fs = true;
-                                }
-                                if ui.add(egui::Button::new("断开").small()).clicked() {
-                                    stop_now = true;
-                                }
-                            });
-                        });
-                    if req_ctrl {
-                        viewer.request_control(my_name.clone());
-                    }
-                    if rel_ctrl {
-                        viewer.release_control();
-                    }
-                    if pen_changed {
-                        viewer.set_pen(pen_en, pen_color, pen_ttl);
-                    }
-                    if changed {
-                        viewer.update_params(self.remote_params.clone());
-                    }
-                    if toggle_fs {
-                        viewer.toggle_fullscreen();
-                    }
-                    if stop_now {
-                        viewer.stop();
-                        self.remote_viewer = None;
-                        self.set_status("已关闭远程桌面", false);
-                    }
-                    ui.add_space(6.0);
-                }
-
-                // Sleek tab strip
+                // Sleek tab strip (viewer controls live inside the popped-out DX11 viewer window's top menu bar)
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), 26.0),
                     egui::Layout::left_to_right(egui::Align::Center),

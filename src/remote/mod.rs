@@ -40,7 +40,7 @@ use self::{
     fec::{adaptive_fec_params, packetize_frame_with_fec, RecvAction, VideoFecReceiver},
     overlay::{spawn_host_overlay, OverlayHandle, StrokeSeg},
     proto::{encode_ctrl, RemoteControlMsg, RemoteInputEvent, StreamParams},
-    viewer::{spawn_viewer_window, ViewerCmd, ViewerHandle},
+    viewer::{spawn_viewer_window, ViewerCmd, ViewerHandle, ViewerUiAction},
 };
 
 const VIEWER_TIMEOUT: Duration = Duration::from_secs(6);
@@ -653,13 +653,12 @@ fn run_host_loop(
 pub struct RemoteViewerSession {
     pub host_peer_id: String,
     pub host_name: String,
+    pub my_name: String,
     pub params: StreamParams,
     pub control_state: ViewerControlState,
-    pub pen_enabled: bool,
-    pub pen_color: [u8; 3],
-    pub pen_ttl_ms: u32,
     rt_cmd_tx: UnboundedSender<KernelCmd>,
     viewer: ViewerHandle,
+    ui_rx: Receiver<ViewerUiAction>,
     fec_rx: VideoFecReceiver,
     closed_flag: Arc<AtomicBool>,
     fps_counter: u32,
@@ -673,6 +672,7 @@ impl RemoteViewerSession {
     pub fn start(
         host_peer_id: String,
         host_name: String,
+        my_name: String,
         params: StreamParams,
         rt_cmd_tx: UnboundedSender<KernelCmd>,
     ) -> Self {
@@ -684,10 +684,9 @@ impl RemoteViewerSession {
         let stroke_peer = host_peer_id.clone();
 
         let title = format!("oneTable 远程桌面 · {host_name}（只读查看 · F11 全屏）");
-        let viewer = spawn_viewer_window(
+        let (viewer, ui_rx) = spawn_viewer_window(
             title,
-            params.width,
-            params.height,
+            params.clone(),
             move |ev: RemoteInputEvent| {
                 if let Some(payload) = encode_ctrl(&RemoteControlMsg::Input(ev)) {
                     let _ = input_tx.send(KernelCmd::SendData {
@@ -732,13 +731,12 @@ impl RemoteViewerSession {
         Self {
             host_peer_id,
             host_name,
+            my_name,
             params,
             control_state: ViewerControlState::ViewOnly,
-            pen_enabled: false,
-            pen_color: [239, 68, 68],
-            pen_ttl_ms: 3000,
             rt_cmd_tx,
             viewer,
+            ui_rx,
             fec_rx: VideoFecReceiver::new(),
             closed_flag,
             fps_counter: 0,
@@ -753,13 +751,15 @@ impl RemoteViewerSession {
         self.closed_flag.load(Ordering::Relaxed)
     }
 
-    pub fn request_control(&mut self, my_name: String) {
+    pub fn request_control(&mut self) {
         if self.control_state != ViewerControlState::ViewOnly {
             return;
         }
         self.control_state = ViewerControlState::Requesting;
+        self.viewer
+            .send(ViewerCmd::SetControlState(ViewerControlState::Requesting));
         if let Some(payload) = encode_ctrl(&RemoteControlMsg::RequestControl {
-            requester_name: my_name,
+            requester_name: self.my_name.clone(),
         }) {
             let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
                 dst_peer_id: self.host_peer_id.clone(),
@@ -774,7 +774,8 @@ impl RemoteViewerSession {
             return;
         }
         self.control_state = ViewerControlState::ViewOnly;
-        self.viewer.send(ViewerCmd::SetControlEnabled(false));
+        self.viewer
+            .send(ViewerCmd::SetControlState(ViewerControlState::ViewOnly));
         if let Some(payload) = encode_ctrl(&RemoteControlMsg::ReleaseControl) {
             let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
                 dst_peer_id: self.host_peer_id.clone(),
@@ -782,17 +783,6 @@ impl RemoteViewerSession {
                 payload,
             });
         }
-    }
-
-    pub fn set_pen(&mut self, enabled: bool, color: [u8; 3], ttl_ms: u32) {
-        self.pen_enabled = enabled;
-        self.pen_color = color;
-        self.pen_ttl_ms = ttl_ms;
-        self.viewer.send(ViewerCmd::SetPenMode {
-            enabled,
-            color,
-            ttl_ms,
-        });
     }
 
     pub fn update_params(&mut self, params: StreamParams) {
@@ -807,10 +797,6 @@ impl RemoteViewerSession {
         }
     }
 
-    pub fn toggle_fullscreen(&self) {
-        self.viewer.send(ViewerCmd::ToggleFullscreen);
-    }
-
     /// Returns `(keep_open, optional_status_message)`.
     pub fn handle_ctrl_from_host(&mut self, msg: RemoteControlMsg) -> (bool, Option<String>) {
         match msg {
@@ -821,17 +807,20 @@ impl RemoteViewerSession {
             }
             RemoteControlMsg::ControlGranted => {
                 self.control_state = ViewerControlState::Controlling;
-                self.viewer.send(ViewerCmd::SetControlEnabled(true));
+                self.viewer
+                    .send(ViewerCmd::SetControlState(ViewerControlState::Controlling));
                 (true, Some("已获得远程控制权限".to_string()))
             }
             RemoteControlMsg::ControlDenied { reason } => {
                 self.control_state = ViewerControlState::ViewOnly;
-                self.viewer.send(ViewerCmd::SetControlEnabled(false));
+                self.viewer
+                    .send(ViewerCmd::SetControlState(ViewerControlState::ViewOnly));
                 (true, Some(reason))
             }
             RemoteControlMsg::ControlRevoked { reason } => {
                 self.control_state = ViewerControlState::ViewOnly;
-                self.viewer.send(ViewerCmd::SetControlEnabled(false));
+                self.viewer
+                    .send(ViewerCmd::SetControlState(ViewerControlState::ViewOnly));
                 (true, Some(reason))
             }
             RemoteControlMsg::DrawStroke {
@@ -886,6 +875,19 @@ impl RemoteViewerSession {
     }
 
     pub fn poll_tick(&mut self, rtt_ms: u32) {
+        let mut actions = Vec::new();
+        while let Ok(act) = self.ui_rx.try_recv() {
+            actions.push(act);
+        }
+        for act in actions {
+            match act {
+                ViewerUiAction::RequestControl => self.request_control(),
+                ViewerUiAction::ReleaseControl => self.release_control(),
+                ViewerUiAction::UpdateParams(p) => self.update_params(p),
+                ViewerUiAction::Disconnect => self.closed_flag.store(true, Ordering::SeqCst),
+            }
+        }
+
         self.rtt_ms.store(rtt_ms, Ordering::Relaxed);
         if self.last_hb_at.elapsed() >= VIEWER_HB_INTERVAL {
             self.last_hb_at = Instant::now();
@@ -904,14 +906,10 @@ impl RemoteViewerSession {
             self.current_fps = self.fps_counter;
             self.fps_counter = 0;
             self.last_stat_at = Instant::now();
-            let mode_str = if self.pen_enabled {
-                "画笔涂鸦中"
-            } else {
-                match self.control_state {
-                    ViewerControlState::ViewOnly => "只读查看",
-                    ViewerControlState::Requesting => "请求控制中…",
-                    ViewerControlState::Controlling => "控制中",
-                }
+            let mode_str = match self.control_state {
+                ViewerControlState::ViewOnly => "只读查看",
+                ViewerControlState::Requesting => "请求控制中…",
+                ViewerControlState::Controlling => "控制中",
             };
             let title = format!(
                 "oneTable 远程桌面 · {} [{}] · {} {}x{} · {} FPS · {} ms（F11 全屏）",
