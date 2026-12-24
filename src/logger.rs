@@ -99,16 +99,16 @@ fn push(level: &str, scope: &str, msg: impl AsRef<str>) {
 
 /// Returns `(new_cursor_seq, lines)` for all log entries with `seq > after_seq`,
 /// capped to the latest `max_lines` entries so sync packets stay compact.
-pub fn lines_since(after_seq: u64, max_lines: usize) -> (u64, Vec<String>) {
+pub fn lines_since(after_seq: u64, max_lines: usize) -> (u64, Vec<(u64, String)>) {
     let Ok(g) = store().lock() else {
         return (after_seq, Vec::new());
     };
     let latest_seq = g.next_seq.saturating_sub(1);
-    let mut matched: Vec<String> = g
+    let mut matched: Vec<(u64, String)> = g
         .lines
         .iter()
         .filter(|(seq, _)| *seq > after_seq)
-        .map(|(_, line)| line.clone())
+        .map(|(seq, line)| (*seq, line.clone()))
         .collect();
     if matched.len() > max_lines {
         let skip = matched.len() - max_lines;

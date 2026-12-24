@@ -373,6 +373,10 @@ fn run_host_loop(
     let mut pending_req: Option<(String, String)> = None;
     let mut desired_params = StreamParams::default();
     let mut effective_bitrate_kbps = desired_params.bitrate_kbps;
+    // Rebuild pacing + ramp cool-down: hardware MFTs frequently ignore live bitrate changes, so
+    // large/persistent deviations rebuild the encoder AT the congestion-controlled bitrate.
+    let mut last_enc_rebuild_at = Instant::now();
+    let mut no_ramp_until = Instant::now();
     let mut last_cc_at = Instant::now();
     let mut idr_fec_boost_until: Option<Instant> = None;
     let mut idr_req_window_start = Instant::now();
@@ -401,6 +405,7 @@ fn run_host_loop(
                     let _ = ui_tx.send(HostUiEvent::ViewerCountChanged(viewers.len()));
                     if was_empty {
                         desired_params = params;
+                        effective_bitrate_kbps = desired_params.bitrate_kbps;
                         encoder = None;
                         frame_id = 1;
                     } else if let Some(ref enc) = encoder {
@@ -603,8 +608,10 @@ fn run_host_loop(
                     if idr_req_in_window == 3 {
                         let new_br = ((effective_bitrate_kbps as f32) * 0.75)
                             .round()
-                            .clamp(3_000.0, desired_params.bitrate_kbps as f32)
+                            .max(3_000.0)
+                            .min(desired_params.bitrate_kbps.max(3_000) as f32)
                             as u32;
+                        no_ramp_until = now_idr + Duration::from_secs(20);
                         if new_br != effective_bitrate_kbps {
                             effective_bitrate_kbps = new_br;
                             if let Some(ref mut enc) = encoder {
@@ -621,6 +628,7 @@ fn run_host_loop(
                             "连续 6 次 IDR 请求未恢复，自动重建硬编码器以强制刷新关键帧",
                         );
                         encoder = None;
+                        last_enc_rebuild_at = now_idr;
                         idr_req_window_start = now_idr;
                         idr_req_in_window = 0;
                     }
@@ -680,15 +688,22 @@ fn run_host_loop(
         let cap = capturer.as_mut().unwrap();
 
         if encoder.is_none() {
+            // Rebuilds (IDR-loop recovery, resolution change, ...) KEEP the congestion-controlled
+            // bitrate instead of snapping back to the viewer's requested maximum!
+            let mut start_params = desired_params.clone();
+            let max_br = desired_params.bitrate_kbps.max(2_000);
+            start_params.bitrate_kbps = effective_bitrate_kbps.clamp(2_000, max_br);
             match MftHardwareEncoder::new(
                 &cap.device,
                 &cap.context,
                 cap.width,
                 cap.height,
-                desired_params.clone(),
+                start_params,
             ) {
                 Ok(enc) => {
-                    let negotiated = enc.params().clone();
+                    let mut negotiated = enc.params().clone();
+                    // Viewers must keep seeing the REQUESTED bitrate (not the temporary reduced one).
+                    negotiated.bitrate_kbps = desired_params.bitrate_kbps;
                     for v_pid in viewers.keys() {
                         send_ctrl_to(
                             &rt_cmd_tx,
@@ -701,7 +716,7 @@ fn run_host_loop(
                         );
                     }
                     encoder = Some(enc);
-                    effective_bitrate_kbps = desired_params.bitrate_kbps;
+                    last_enc_rebuild_at = Instant::now();
                     need_idr = true;
                 }
                 Err(e) => {
@@ -718,10 +733,16 @@ fn run_host_loop(
         // dynamically without restarting the encoder; on clean link (<0.5%), ramp back up.
         if last_cc_at.elapsed() >= Duration::from_secs(1) {
             last_cc_at = Instant::now();
-            let target_max = enc.params().bitrate_kbps;
+            let target_max = desired_params.bitrate_kbps.max(2_000);
             let new_br = if loss_pct >= 2.0 {
+                // Congestion: back off and hold off ramping for 20s so we settle near the real
+                // path capacity instead of oscillating around a carrier UDP throttle.
+                no_ramp_until = Instant::now() + Duration::from_secs(20);
                 ((effective_bitrate_kbps as f32) * 0.75) as u32
-            } else if loss_pct < 0.5 && effective_bitrate_kbps < target_max {
+            } else if loss_pct < 0.5
+                && effective_bitrate_kbps < target_max
+                && Instant::now() >= no_ramp_until
+            {
                 ((effective_bitrate_kbps as f32) * 1.10).ceil() as u32
             } else {
                 effective_bitrate_kbps
@@ -737,6 +758,29 @@ fn run_host_loop(
                         new_br, loss_pct
                     ),
                 );
+            }
+
+            // Hardware MFT drivers often ignore live MEAN_BIT_RATE updates (log showed a 2.2 Mbps
+            // target while the encoder kept emitting ~15 Mbps). If the effective target drifted far
+            // from what the encoder was actually initialised with, rebuild it at the new bitrate.
+            let init_br = enc.params().bitrate_kbps as f32;
+            let eff = effective_bitrate_kbps as f32;
+            let rebuild_down =
+                eff < init_br * 0.75 && last_enc_rebuild_at.elapsed() >= Duration::from_secs(3);
+            let rebuild_up =
+                eff > init_br * 1.5 && last_enc_rebuild_at.elapsed() >= Duration::from_secs(12);
+            if rebuild_down || rebuild_up {
+                logger::info(
+                    "remote",
+                    format!(
+                        "码率目标 {} kbps 偏离编码器实际 {} kbps，重建编码器使其真正生效",
+                        effective_bitrate_kbps, init_br as u32
+                    ),
+                );
+                last_enc_rebuild_at = Instant::now();
+                encoder = None;
+                need_idr = true;
+                continue;
             }
         }
 

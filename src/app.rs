@@ -82,6 +82,9 @@ struct SharedLogPacket {
     peers_brief: Vec<String>,
     full_sync: bool,
     lines: Vec<String>,
+    /// Per-line monotonically increasing sequence numbers (receiver de-duplicates by these).
+    #[serde(default)]
+    seqs: Vec<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -93,6 +96,7 @@ struct PeerSharedLog {
     virtual_ip: Option<String>,
     peers_brief: Vec<String>,
     updated_at_hms: String,
+    last_seq: u64,
     lines: std::collections::VecDeque<String>,
 }
 
@@ -741,7 +745,12 @@ impl OneTableApp {
         out
     }
 
-    fn build_local_log_packet(&self, full_sync: bool, lines: Vec<String>) -> Option<Vec<u8>> {
+    fn build_local_log_packet(
+        &self,
+        full_sync: bool,
+        seq_lines: Vec<(u64, String)>,
+    ) -> Option<Vec<u8>> {
+        let (seqs, lines): (Vec<u64>, Vec<String>) = seq_lines.into_iter().unzip();
         let room = self.active_room.as_ref()?;
         let local_ips: Vec<String> = room
             .self_peer
@@ -792,6 +801,7 @@ impl OneTableApp {
             peers_brief,
             full_sync,
             lines,
+            seqs,
         };
         let json = serde_json::to_vec(&pkt).ok()?;
         let mut out = Vec::with_capacity(4 + json.len());
@@ -816,7 +826,7 @@ impl OneTableApp {
             }
         }
         if !new_connected.is_empty() {
-            let recent = logger::recent_lines(60);
+            let (_, recent) = logger::lines_since(0, 60);
             if let Some(payload) = self.build_local_log_packet(true, recent) {
                 for pid in new_connected {
                     self.synced_log_peers.insert(pid.clone());
@@ -1611,6 +1621,7 @@ impl OneTableApp {
                             .map(|s| s.mode != LinkMode::Probing)
                             .unwrap_or(false);
                         let alive = mode != LinkMode::Probing;
+                        let prev_mode = room.peer_status.get(&peer_id).map(|s| s.mode.clone());
                         let mode_copy = mode.clone();
                         room.peer_status.insert(
                             peer_id.clone(),
@@ -1626,6 +1637,33 @@ impl OneTableApp {
                                 voice_joined: peer_voice_joined.unwrap_or(prev_voice),
                             },
                         );
+                        if let Some(pm) = &prev_mode {
+                            if alive && was_alive && *pm != mode_copy {
+                                let label = |m: &LinkMode| match m {
+                                    LinkMode::Direct { channel } => channel.label_zh().to_string(),
+                                    LinkMode::Relay { via_peer_id } => format!("中继({via_peer_id})"),
+                                    LinkMode::Probing => "探测中".to_string(),
+                                };
+                                let who = room
+                                    .peers
+                                    .iter()
+                                    .find(|p| p.identity.peer_id == peer_id)
+                                    .map(|p| p.identity.display_name.clone())
+                                    .unwrap_or_else(|| peer_id.clone());
+                                logger::info(
+                                    "route",
+                                    format!(
+                                        "与 {who} 链路切换：{} → {}（{}）",
+                                        label(pm),
+                                        label(&mode_copy),
+                                        room.peer_status
+                                            .get(&peer_id)
+                                            .and_then(|s| s.endpoint.clone())
+                                            .unwrap_or_else(|| "—".to_string())
+                                    ),
+                                );
+                            }
+                        }
                         if alive && !was_alive {
                             let name = room
                                 .peers
@@ -1789,13 +1827,23 @@ impl OneTableApp {
                                 entry.virtual_ip = pkt.virtual_ip;
                                 entry.peers_brief = pkt.peers_brief;
                                 entry.updated_at_hms = now_hms();
-                                if pkt.full_sync && entry.lines.is_empty() {
-                                    for l in pkt.lines {
-                                        entry.lines.push_back(l);
+                                // A full sync means the sender (re)started or just met us: reset history.
+                                if pkt.full_sync {
+                                    entry.lines.clear();
+                                    entry.last_seq = 0;
+                                }
+                                if pkt.seqs.len() == pkt.lines.len() {
+                                    // Exact de-duplication by sender-side sequence number.
+                                    for (s, l) in pkt.seqs.into_iter().zip(pkt.lines) {
+                                        if s > entry.last_seq {
+                                            entry.last_seq = s;
+                                            entry.lines.push_back(l);
+                                        }
                                     }
                                 } else {
+                                    // Legacy peers without sequence numbers.
                                     for l in pkt.lines {
-                                        if entry.lines.back().map(|x| x.as_str()) != Some(l.as_str()) {
+                                        if !entry.lines.iter().rev().take(80).any(|x| *x == l) {
                                             entry.lines.push_back(l);
                                         }
                                     }
