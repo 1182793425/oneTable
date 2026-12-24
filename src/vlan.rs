@@ -140,6 +140,11 @@ impl VlanSession {
 
                     if is_bcast_or_mcast {
                         let dst_port = extract_udp_dst_port(raw).unwrap_or(0);
+                        // Drop pure Windows OS background discovery noise (NetBIOS/SSDP/WSD/mDNS/LLMNR)
+                        // while forwarding ALL games' broadcast & multicast discovery universally.
+                        if matches!(dst_port, 137 | 138 | 1900 | 3702 | 5353 | 5355) {
+                            continue;
+                        }
                         if !limiter.allow((dst_ip, dst_port), Instant::now()) {
                             continue;
                         }
@@ -338,17 +343,32 @@ fn configure_adapter_ip_and_mtu(name: &str, ip: Ipv4Addr, mtu: u32) -> Result<()
         ])
         .output();
 
-    // Route Minecraft LAN multicast discovery (224.0.2.60/32) onto the `oneTable` adapter
-    // (store=active ensures Windows removes this route automatically when the adapter closes).
+    // Universal game LAN discovery (zero game-specific hardcoding):
+    // Because `oneTable` has NO default gateway (0.0.0.0/0), setting a low interface metric
+    // + active 224.0.0.0/4 multicast route never affects internet or physical LAN unicast,
+    // while ensuring ALL games' unbound 255.255.255.255 broadcast & 224.0.0.0/4 multicast
+    // room discovery automatically traverse the virtual LAN (auto-removed when adapter closes).
+    let _ = hidden_cmd("netsh")
+        .args([
+            "interface",
+            "ipv4",
+            "set",
+            "interface",
+            name,
+            "metric=5",
+            "store=active",
+        ])
+        .output();
+
     let _ = hidden_cmd("netsh")
         .args([
             "interface",
             "ipv4",
             "add",
             "route",
-            "224.0.2.60/32",
+            "224.0.0.0/4",
             &format!("interface={name}"),
-            "metric=1",
+            "metric=5",
             "store=active",
         ])
         .output();
