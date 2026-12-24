@@ -371,6 +371,8 @@ fn run_host_loop(
     let mut controller: Option<(String, String)> = None;
     let mut pending_req: Option<(String, String)> = None;
     let mut desired_params = StreamParams::default();
+    let mut effective_bitrate_kbps = desired_params.bitrate_kbps;
+    let mut last_cc_at = Instant::now();
     let mut need_idr = false;
     let mut loss_pct: f32 = 0.0;
     let mut frame_id: u32 = 1;
@@ -416,6 +418,7 @@ fn run_host_loop(
                 }
                 HostCtrl::UpdateParams { peer_id, params } => {
                     if viewers.contains_key(&peer_id) {
+                        effective_bitrate_kbps = params.bitrate_kbps;
                         desired_params = params;
                         encoder = None;
                         need_idr = true;
@@ -658,6 +661,7 @@ fn run_host_loop(
                         );
                     }
                     encoder = Some(enc);
+                    effective_bitrate_kbps = desired_params.bitrate_kbps;
                     need_idr = true;
                 }
                 Err(e) => {
@@ -668,6 +672,33 @@ fn run_host_loop(
             }
         }
         let enc = encoder.as_mut().unwrap();
+
+        // WAN/P2P/Relay AIMD congestion control (runs every 1s):
+        // Priority: 1. Input -> 2. FPS -> 3. Quality. On loss >= 2%, step down bitrate
+        // dynamically without restarting the encoder; on clean link (<0.5%), ramp back up.
+        if last_cc_at.elapsed() >= Duration::from_secs(1) {
+            last_cc_at = Instant::now();
+            let target_max = enc.params().bitrate_kbps;
+            let new_br = if loss_pct >= 2.0 {
+                ((effective_bitrate_kbps as f32) * 0.75) as u32
+            } else if loss_pct < 0.5 && effective_bitrate_kbps < target_max {
+                ((effective_bitrate_kbps as f32) * 1.10).ceil() as u32
+            } else {
+                effective_bitrate_kbps
+            }
+            .clamp(2_000, target_max);
+            if new_br != effective_bitrate_kbps {
+                effective_bitrate_kbps = new_br;
+                enc.set_dynamic_bitrate(new_br);
+                logger::info(
+                    "remote",
+                    format!(
+                        "自适应码率调整：{} kbps（当前丢包 {:.1}%）",
+                        new_br, loss_pct
+                    ),
+                );
+            }
+        }
 
         let frame_interval = Duration::from_micros(1_000_000 / enc.params().fps.max(15) as u64);
         // Do NOT sleep blindly before AcquireNextFrame: DWM's kernel VSync event already paces

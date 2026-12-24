@@ -39,7 +39,7 @@ const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [380.0, 290.0];
 const SETTINGS_SIZE: [f32; 2] = [380.0, 420.0];
-const ROOM_SIZE: [f32; 2] = [600.0, 560.0];
+const ROOM_SIZE: [f32; 2] = [660.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
 const COL_REMOTE_W: f32 = 52.0;
 const COL_VLAN_W: f32 = 48.0;
@@ -2806,6 +2806,33 @@ impl OneTableApp {
                 ui.add_space(8.0);
 
                 if self.room_tab == RoomTab::Members {
+                    // Dynamically compute right-side column widths so long NAT/link/IP strings never clip
+                    // and headers stay strictly aligned with every member row.
+                    let mut col_nat_w = COL_NAT_W;
+                    let mut col_link_w = COL_LINK_W;
+                    let mut col_vip_w = COL_VIP_W;
+                    for (peer, is_me) in &all_members {
+                        let pid = &peer.identity.peer_id;
+                        let pstat = status_snapshot.get(pid);
+                        let vip = peer.identity.virtual_ip.as_deref().unwrap_or("—");
+                        col_vip_w = col_vip_w.max((vip.len() as f32 * 7.2 + 8.0).min(115.0));
+                        let has_v6 = if *is_me {
+                            has_local_v6
+                        } else {
+                            peer.network.has_ipv6
+                        };
+                        if has_v6 {
+                            col_nat_w = col_nat_w.max(122.0);
+                        }
+                        if let Some(s) = pstat {
+                            if let Some(ms) = s.rtt_ms {
+                                if ms >= 100 {
+                                    col_link_w = col_link_w.max(98.0);
+                                }
+                            }
+                        }
+                    }
+
                     // Fixed aligned column headers
                     egui::Frame::NONE
                         .fill(egui::Color32::TRANSPARENT)
@@ -2821,7 +2848,7 @@ impl OneTableApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.add_sized(
-                                                [COL_LINK_W, 16.0],
+                                                [col_link_w, 16.0],
                                                 egui::Label::new(
                                                     egui::RichText::new("连接方式")
                                                         .size(11.0)
@@ -2829,7 +2856,7 @@ impl OneTableApp {
                                                 ),
                                             );
                                             ui.add_sized(
-                                                [COL_NAT_W, 16.0],
+                                                [col_nat_w, 16.0],
                                                 egui::Label::new(
                                                     egui::RichText::new("NAT")
                                                         .size(11.0)
@@ -2853,7 +2880,7 @@ impl OneTableApp {
                                                 ),
                                             );
                                             ui.add_sized(
-                                                [COL_VIP_W, 16.0],
+                                                [col_vip_w, 16.0],
                                                 egui::Label::new(
                                                     egui::RichText::new("虚拟 IP")
                                                         .size(11.0)
@@ -2997,33 +3024,88 @@ impl OneTableApp {
                                                     .size(12.5),
                                                 );
                                                 if *is_me {
-                                                    ui.label(
-                                                        egui::RichText::new("我")
-                                                            .size(11.0)
-                                                            .color(egui::Color32::GRAY),
+                                                    let (r, resp) = ui.allocate_exact_size(
+                                                        egui::vec2(15.0, 14.0),
+                                                        egui::Sense::hover(),
                                                     );
+                                                    let p = ui.painter();
+                                                    p.rect_filled(
+                                                        r,
+                                                        egui::CornerRadius::same(3),
+                                                        egui::Color32::from_rgb(228, 228, 231),
+                                                    );
+                                                    p.text(
+                                                        r.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "我",
+                                                        egui::FontId::proportional(9.5),
+                                                        egui::Color32::from_rgb(82, 82, 91),
+                                                    );
+                                                    resp.on_hover_text("本机");
                                                 }
                                                 if is_peer_host {
-                                                    ui.label(
-                                                        egui::RichText::new("[房主]")
-                                                            .size(11.0)
-                                                            .color(egui::Color32::from_rgb(
-                                                                37, 99, 235,
-                                                            )),
+                                                    // Crisp golden crown icon (replaces "[房主]" text)
+                                                    let (r, resp) = ui.allocate_exact_size(
+                                                        egui::vec2(14.0, 12.0),
+                                                        egui::Sense::hover(),
                                                     );
+                                                    let p = ui.painter();
+                                                    let gold = egui::Color32::from_rgb(217, 119, 6);
+                                                    let pts = vec![
+                                                        egui::pos2(r.left() + 1.5, r.bottom() - 2.0),
+                                                        egui::pos2(r.left() + 1.0, r.top() + 3.0),
+                                                        egui::pos2(r.left() + 4.5, r.center().y + 1.0),
+                                                        egui::pos2(r.center().x, r.top() + 1.5),
+                                                        egui::pos2(r.right() - 4.5, r.center().y + 1.0),
+                                                        egui::pos2(r.right() - 1.0, r.top() + 3.0),
+                                                        egui::pos2(r.right() - 1.5, r.bottom() - 2.0),
+                                                    ];
+                                                    p.add(egui::Shape::convex_polygon(
+                                                        pts,
+                                                        gold,
+                                                        egui::Stroke::NONE,
+                                                    ));
+                                                    resp.on_hover_text("房主");
                                                 }
                                                 if is_relay {
-                                                    ui.label(
-                                                        egui::RichText::new(if relay_manual {
-                                                            "[中继·手动]"
-                                                        } else {
-                                                            "[中继]"
-                                                        })
-                                                        .size(11.0)
-                                                        .color(egui::Color32::from_rgb(
-                                                            15, 118, 110,
-                                                        )),
+                                                    // Crisp teal relay-node icon (replaces "[中继]" text)
+                                                    let (r, resp) = ui.allocate_exact_size(
+                                                        egui::vec2(14.0, 12.0),
+                                                        egui::Sense::hover(),
                                                     );
+                                                    let p = ui.painter();
+                                                    let teal = egui::Color32::from_rgb(15, 118, 110);
+                                                    let stroke = egui::Stroke::new(1.5, teal);
+                                                    let c = r.center();
+                                                    p.circle_filled(
+                                                        egui::pos2(r.left() + 2.5, c.y),
+                                                        2.0,
+                                                        teal,
+                                                    );
+                                                    p.circle_filled(
+                                                        egui::pos2(r.right() - 2.5, c.y),
+                                                        2.0,
+                                                        teal,
+                                                    );
+                                                    p.line_segment(
+                                                        [
+                                                            egui::pos2(r.left() + 4.0, c.y - 2.2),
+                                                            egui::pos2(r.right() - 4.0, c.y - 2.2),
+                                                        ],
+                                                        stroke,
+                                                    );
+                                                    p.line_segment(
+                                                        [
+                                                            egui::pos2(r.left() + 4.0, c.y + 2.2),
+                                                            egui::pos2(r.right() - 4.0, c.y + 2.2),
+                                                        ],
+                                                        stroke,
+                                                    );
+                                                    resp.on_hover_text(if relay_manual {
+                                                        "中继节点（手动指定）"
+                                                    } else {
+                                                        "自动中继节点"
+                                                    });
                                                 }
 
                                                 ui.with_layout(
@@ -3032,7 +3114,7 @@ impl OneTableApp {
                                                     ),
                                                     |ui| {
                                                         ui.add_sized(
-                                                            [COL_LINK_W, 20.0],
+                                                            [col_link_w, 20.0],
                                                             egui::Label::new(
                                                                 egui::RichText::new(&link_label)
                                                                     .size(11.5)
@@ -3041,7 +3123,7 @@ impl OneTableApp {
                                                             ),
                                                         );
                                                         ui.add_sized(
-                                                            [COL_NAT_W, 20.0],
+                                                            [col_nat_w, 20.0],
                                                             egui::Label::new(
                                                                 egui::RichText::new(&nat_label)
                                                                     .size(11.5)
@@ -3128,7 +3210,7 @@ impl OneTableApp {
                                                             ),
                                                         );
                                                         ui.add_sized(
-                                                            [COL_VIP_W, 20.0],
+                                                            [col_vip_w, 20.0],
                                                             egui::Label::new(
                                                                 egui::RichText::new(vip)
                                                                     .size(11.5)

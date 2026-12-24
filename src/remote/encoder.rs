@@ -319,6 +319,19 @@ mod win_enc {
             }
         }
 
+        /// Dynamically adjusts encoder target bitrate on the fly (no MFT rebuild, zero frame drop)
+        /// for WAN/P2P/Relay congestion control: sacrifices bitrate first to protect input & FPS.
+        pub fn set_dynamic_bitrate(&self, bitrate_kbps: u32) {
+            if let Some(ref api) = self.codec_api {
+                let bps = bitrate_kbps.clamp(1_500, 100_000) * 1000;
+                unsafe {
+                    set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bps);
+                    let vbv = (bps / self.params.fps.max(1)).max(65_536);
+                    set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, vbv);
+                }
+            }
+        }
+
         /// Converts GPU BGRA texture -> NV12 in the ring pool and feeds the MFT encoder.
         pub fn encode_frame(
             &mut self,
