@@ -16,6 +16,8 @@ pub struct LocalConfig {
     #[serde(default = "default_chat_font_size")]
     pub chat_font_size: f32,
     #[serde(default)]
+    pub chat_dnd: bool,
+    #[serde(default)]
     pub window_pos: Option<[f32; 2]>,
 }
 
@@ -25,6 +27,7 @@ impl Default for LocalConfig {
             server_url: DEFAULT_SERVER_URL.to_string(),
             nickname: "玩家".to_string(),
             chat_font_size: default_chat_font_size(),
+            chat_dnd: false,
             window_pos: None,
         }
     }

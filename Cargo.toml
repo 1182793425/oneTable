@@ -1,6 +1,6 @@
 [package]
 name = "oneTable"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 [[bin]]
@@ -17,6 +17,16 @@ url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 socket2 = { version = "0.5", features = ["all"] }
 wintun = "0.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 opt-level = "s"

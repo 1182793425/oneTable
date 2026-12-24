@@ -3,21 +3,35 @@
 mod app;
 mod config;
 mod direct;
+mod instance;
 mod kernel;
 mod logger;
+mod notify;
 mod signal;
+mod tray;
 mod updater;
 mod vlan;
 
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    // Enforce single instance BEFORE touching logs so a duplicate launch never wipes active logs.
+    let Some(instance_guard) = instance::SingleInstanceGuard::acquire() else {
+        return Ok(());
+    };
+
     // Always clear previous session logs immediately on launch.
     logger::init_and_clear();
 
     let cfg = config::LocalConfig::load();
+    let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("oneTable")
+        .with_icon(egui::IconData {
+            rgba: icon_rgba,
+            width: icon_w,
+            height: icon_h,
+        })
         .with_inner_size([380.0, 290.0])
         .with_min_inner_size([360.0, 270.0]);
     if let Some([x, y]) = cfg.window_pos {
@@ -35,7 +49,7 @@ fn main() -> eframe::Result<()> {
     let res = eframe::run_native(
         "oneTable",
         options,
-        Box::new(|cc| Ok(Box::new(app::OneTableApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::OneTableApp::new(cc, instance_guard)))),
     );
 
     // Always clear all logs immediately on exit.

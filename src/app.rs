@@ -1,19 +1,29 @@
-use std::{collections::HashMap, sync::mpsc::Receiver};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+        Arc,
+    },
+};
 
 use eframe::egui;
 
 use crate::{
     config::LocalConfig,
     direct::{self, DirectInvite},
+    instance::SingleInstanceGuard,
     kernel::{
         self, ChannelKind, KernelCmd, KernelEvent, KernelHandle, LinkMode, NatKind,
         SpeedtestResult, TrafficClass, TransferSnapshot,
     },
     logger,
+    notify::{NotificationCenter, NotifyKind},
     signal::{
         self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle,
         StartAction,
     },
+    tray::{self, TrayEvent, TrayHandle},
     updater::{self, RemoteVersionInfo, UpdateEvent, UpdateHandle},
     vlan::{VlanSession, VLAN_MAGIC},
 };
@@ -154,12 +164,36 @@ pub struct OneTableApp {
 
     status_text: String,
     status_is_error: bool,
+
+    // Single-instance, system tray, and background Windows notification layer
+    _instance_guard: SingleInstanceGuard,
+    wake_requested: Arc<AtomicBool>,
+    tray: TrayHandle,
+    tray_rx: Receiver<TrayEvent>,
+    notifier: NotificationCenter,
+    allow_exit: bool,
+    window_hidden: bool,
+    window_focused: bool,
+    hid_to_tray_notified: bool,
 }
 
 impl OneTableApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, instance_guard: SingleInstanceGuard) -> Self {
         install_chinese_font(&cc.egui_ctx);
         apply_compact_style(&cc.egui_ctx);
+
+        let (tray, tray_rx) = tray::spawn_tray(cc.egui_ctx.clone());
+        let notifier = NotificationCenter::windows_tray(tray.clone());
+        let wake_requested = Arc::new(AtomicBool::new(false));
+        let wake_flag = Arc::clone(&wake_requested);
+        let wake_ctx = cc.egui_ctx.clone();
+        instance_guard.spawn_wake_listener(move || {
+            wake_flag.store(true, Ordering::SeqCst);
+            wake_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            wake_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            wake_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            wake_ctx.request_repaint();
+        });
 
         let config = LocalConfig::load();
         let last_saved_pos = config.window_pos;
@@ -199,6 +233,65 @@ impl OneTableApp {
             available_update: None,
             status_text: "就绪".to_string(),
             status_is_error: false,
+            _instance_guard: instance_guard,
+            wake_requested,
+            tray,
+            tray_rx,
+            notifier,
+            allow_exit: false,
+            window_hidden: false,
+            window_focused: true,
+            hid_to_tray_notified: false,
+        }
+    }
+
+    fn is_foreground(&self) -> bool {
+        !self.window_hidden && self.window_focused
+    }
+
+    fn show_main_window(&mut self, ctx: &egui::Context) {
+        self.window_hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn request_real_exit(&mut self, ctx: &egui::Context) {
+        self.allow_exit = true;
+        if let Some(mut v) = self.vlan.take() {
+            v.stop();
+        }
+        self.vlan_connecting = false;
+        self.vlan_rx = None;
+        if let Some(p2p) = self.p2p.take() {
+            let is_direct = self.active_room.as_ref().map(|r| r.is_direct).unwrap_or(false);
+            if is_direct {
+                p2p.cmd(KernelCmd::BroadcastLeaveAndStop);
+            } else {
+                p2p.cmd(KernelCmd::Stop);
+            }
+        }
+        if let Some(handle) = self.signal.take() {
+            let _ = handle.cmd_tx.send(SignalCmd::LeaveAndClose);
+        }
+        self.tray.shutdown();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn poll_tray_and_wake(&mut self, ctx: &egui::Context) {
+        if self.wake_requested.swap(false, Ordering::SeqCst) {
+            self.show_main_window(ctx);
+        }
+        let mut events = Vec::new();
+        while let Ok(ev) = self.tray_rx.try_recv() {
+            events.push(ev);
+        }
+        for ev in events {
+            match ev {
+                TrayEvent::ShowWindow => self.show_main_window(ctx),
+                TrayEvent::Exit => self.request_real_exit(ctx),
+            }
         }
     }
 
@@ -754,6 +847,7 @@ impl OneTableApp {
                             });
                         }
                     }
+                    let mut joined_name = None;
                     if let Some(room) = &mut self.active_room {
                         room.peers
                             .retain(|p| p.identity.peer_id != peer.identity.peer_id);
@@ -762,6 +856,11 @@ impl OneTableApp {
                         room.summary.member_count = room.peers.len() + 1;
                         logger::info("room", format!("{name} 加入房间"));
                         self.set_status(format!("{name} 加入房间"), false);
+                        joined_name = Some(name);
+                    }
+                    if let Some(name) = joined_name {
+                        self.notifier
+                            .notify_if_background(self.is_foreground(), NotifyKind::PeerJoined { name });
                     }
                     self.sync_vlan_routes();
                 }
@@ -769,13 +868,23 @@ impl OneTableApp {
                     if let Some(p2p) = &self.p2p {
                         p2p.cmd(KernelCmd::RemovePeer(peer_id.clone()));
                     }
+                    let mut left_name = None;
                     if let Some(room) = &mut self.active_room {
+                        left_name = room
+                            .peers
+                            .iter()
+                            .find(|p| p.identity.peer_id == peer_id)
+                            .map(|p| p.identity.display_name.clone());
                         room.peers.retain(|p| p.identity.peer_id != peer_id);
                         room.peer_status.remove(&peer_id);
                         room.last_speedtest.remove(&peer_id);
                         room.summary.member_count = room.peers.len() + 1;
                         logger::info("room", format!("成员离开：{peer_id}"));
                         self.set_status("有成员离开房间", false);
+                    }
+                    if let Some(name) = left_name {
+                        self.notifier
+                            .notify_if_background(self.is_foreground(), NotifyKind::PeerLeft { name });
                     }
                     self.sync_vlan_routes();
                 }
@@ -824,6 +933,12 @@ impl OneTableApp {
                     self.chat_input.clear();
                     self.editing_room_pw = false;
                     self.page = Page::Home;
+                    self.notifier.notify_if_background(
+                        self.is_foreground(),
+                        NotifyKind::Kicked {
+                            reason: reason.clone(),
+                        },
+                    );
                     self.set_status(reason, true);
                     Self::resize_viewport(ctx, HOME_SIZE);
                 }
@@ -1023,6 +1138,7 @@ impl OneTableApp {
                         }
                     } else if payload.len() > 4 && &payload[0..4] == CHAT_MAGIC {
                         if let Ok(text) = String::from_utf8(payload[4..].to_vec()) {
+                            let mut chat_notify: Option<(String, String)> = None;
                             if let Some(room) = &mut self.active_room {
                                 let sender = room
                                     .peers
@@ -1033,6 +1149,8 @@ impl OneTableApp {
                                 let msg = serde_json::from_str::<ChatMessage>(&text)
                                     .unwrap_or_else(|_| ChatMessage::new(from_peer_id, sender, text));
                                 if !room.chat_messages.iter().any(|m| m.id == msg.id) {
+                                    let notify_sender = msg.sender.clone();
+                                    let notify_text = msg.text.clone();
                                     room.chat_messages.push(msg);
                                     if room.chat_messages.len() > 200 {
                                         let drop_n = room.chat_messages.len() - 200;
@@ -1041,7 +1159,16 @@ impl OneTableApp {
                                     if self.room_tab != RoomTab::Chat {
                                         self.unread_chat += 1;
                                     }
+                                    if !self.config.chat_dnd {
+                                        chat_notify = Some((notify_sender, notify_text));
+                                    }
                                 }
+                            }
+                            if let Some((sender, text)) = chat_notify {
+                                self.notifier.notify_if_background(
+                                    self.is_foreground(),
+                                    NotifyKind::ChatMessage { sender, text },
+                                );
                             }
                         }
                     }
@@ -1076,6 +1203,12 @@ impl OneTableApp {
                         },
                         false,
                     );
+                    self.notifier.notify_if_background(
+                        self.is_foreground(),
+                        NotifyKind::UpdateAvailable {
+                            version: info.version.clone(),
+                        },
+                    );
                     self.available_update = Some(info);
                 }
                 UpdateEvent::Downloading => {
@@ -1086,7 +1219,7 @@ impl OneTableApp {
                     self.update_downloading = false;
                     self.updater = None;
                     self.set_status("更新已就绪，正在重启…", false);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.request_real_exit(ctx);
                 }
                 UpdateEvent::Error(msg) => {
                     self.update_checking = false;
@@ -2257,6 +2390,36 @@ impl OneTableApp {
                                         self.config.save();
                                     }
                                     ui.add_space(6.0);
+                                    let dnd_on = self.config.chat_dnd;
+                                    let dnd_label = if dnd_on { "免打扰：开" } else { "免打扰" };
+                                    let dnd_btn = egui::Button::new(
+                                        egui::RichText::new(dnd_label).size(11.5).color(if dnd_on {
+                                            egui::Color32::from_rgb(217, 119, 6)
+                                        } else {
+                                            egui::Color32::from_rgb(63, 63, 70)
+                                        }),
+                                    );
+                                    if ui
+                                        .add_sized([if dnd_on { 68.0 } else { 48.0 }, 22.0], dnd_btn)
+                                        .on_hover_text(if dnd_on {
+                                            "聊天室免打扰已开启：后台收到新消息不弹出 Windows 通知（点击关闭）"
+                                        } else {
+                                            "开启后，后台收到聊天消息不再弹出 Windows 通知"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.config.chat_dnd = !self.config.chat_dnd;
+                                        self.config.save();
+                                        self.set_status(
+                                            if self.config.chat_dnd {
+                                                "已开启聊天室免打扰"
+                                            } else {
+                                                "已关闭聊天室免打扰"
+                                            },
+                                            false,
+                                        );
+                                    }
+                                    ui.add_space(4.0);
                                     if ui
                                         .add_sized([40.0, 22.0], egui::Button::new("清屏"))
                                         .on_hover_text("清空自己看到的聊天记录")
@@ -3027,10 +3190,33 @@ fn now_hms() -> String {
 
 impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        self.poll_tray_and_wake(ctx);
+
+        // Intercept window close (top-right X): hide to system tray instead of exiting.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_hidden = true;
+            if !self.hid_to_tray_notified {
+                self.hid_to_tray_notified = true;
+                self.notifier.notify_if_background(
+                    false,
+                    NotifyKind::System {
+                        title: "oneTable 已最小化到托盘".to_string(),
+                        body: "点击托盘图标恢复窗口，右键托盘图标可退出程序。".to_string(),
+                    },
+                );
+            }
+            return;
+        }
+
         // Track window position in memory so we persist it cleanly on exit
-        if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
-            if rect.min.x.is_finite() && rect.min.y.is_finite() {
-                self.last_saved_pos = Some([rect.min.x, rect.min.y]);
+        if !self.window_hidden {
+            if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+                if rect.min.x.is_finite() && rect.min.y.is_finite() {
+                    self.last_saved_pos = Some([rect.min.x, rect.min.y]);
+                }
             }
         }
         self.poll_signal_and_kernel(ctx);
@@ -3074,6 +3260,7 @@ impl eframe::App for OneTableApp {
         if let Some(mut v) = self.vlan.take() {
             v.stop();
         }
+        self.tray.shutdown();
         // Save last window position for next launch.
         if self.last_saved_pos.is_some() {
             self.config.window_pos = self.last_saved_pos;
