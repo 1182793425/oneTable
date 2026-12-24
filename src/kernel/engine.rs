@@ -96,6 +96,13 @@ pub enum KernelCmd {
         class: TrafficClass,
         payload: Vec<u8>,
     },
+    /// Batched upload of pre-MTU-sized packets (e.g. video + FEC shards) resolving route once
+    /// with gentle micro-pacing to avoid overflowing UDP socket buffers on bursty IDR frames.
+    SendDataBatch {
+        dst_peer_id: String,
+        class: TrafficClass,
+        payloads: Vec<Vec<u8>>,
+    },
     /// Generic upload broadcast to all room peers.
     BroadcastData {
         class: TrafficClass,
@@ -678,6 +685,22 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 )
                                 .await;
                             }
+                            KernelCmd::SendDataBatch {
+                                dst_peer_id,
+                                class,
+                                payloads,
+                            } => {
+                                send_batch_payloads(
+                                    &sock_v4,
+                                    sock_v6.as_ref(),
+                                    &mut peers,
+                                    &self_peer_id,
+                                    &dst_peer_id,
+                                    class,
+                                    &payloads,
+                                )
+                                .await;
+                            }
                             KernelCmd::BroadcastData { class, payload } => {
                                 let peer_ids: Vec<String> = peers.keys().cloned().collect();
                                 for pid in peer_ids {
@@ -718,45 +741,6 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 logger::info("kernel", "内核已停止");
                                 return;
                             }
-                        }
-                    }
-
-                    Some(cmd) = bulk_cmd_rx.recv() => {
-                        match cmd {
-                            KernelCmd::SendData {
-                                dst_peer_id,
-                                class,
-                                payload,
-                            } => {
-                                send_abstract_payload(
-                                    &sock_v4,
-                                    sock_v6.as_ref(),
-                                    &mut peers,
-                                    &self_peer_id,
-                                    &dst_peer_id,
-                                    class,
-                                    &payload,
-                                    &mut next_msg_id,
-                                )
-                                .await;
-                            }
-                            KernelCmd::BroadcastData { class, payload } => {
-                                let peer_ids: Vec<String> = peers.keys().cloned().collect();
-                                for pid in peer_ids {
-                                    send_abstract_payload(
-                                        &sock_v4,
-                                        sock_v6.as_ref(),
-                                        &mut peers,
-                                        &self_peer_id,
-                                        &pid,
-                                        class,
-                                        &payload,
-                                        &mut next_msg_id,
-                                    )
-                                    .await;
-                                }
-                            }
-                            _ => {}
                         }
                     }
 
@@ -851,6 +835,61 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &emit,
                                 ).await;
                             }
+                        }
+                    }
+
+                    Some(cmd) = bulk_cmd_rx.recv() => {
+                        match cmd {
+                            KernelCmd::SendData {
+                                dst_peer_id,
+                                class,
+                                payload,
+                            } => {
+                                send_abstract_payload(
+                                    &sock_v4,
+                                    sock_v6.as_ref(),
+                                    &mut peers,
+                                    &self_peer_id,
+                                    &dst_peer_id,
+                                    class,
+                                    &payload,
+                                    &mut next_msg_id,
+                                )
+                                .await;
+                            }
+                            KernelCmd::SendDataBatch {
+                                dst_peer_id,
+                                class,
+                                payloads,
+                            } => {
+                                send_batch_payloads(
+                                    &sock_v4,
+                                    sock_v6.as_ref(),
+                                    &mut peers,
+                                    &self_peer_id,
+                                    &dst_peer_id,
+                                    class,
+                                    &payloads,
+                                )
+                                .await;
+                            }
+                            KernelCmd::BroadcastData { class, payload } => {
+                                let peer_ids: Vec<String> = peers.keys().cloned().collect();
+                                for pid in peer_ids {
+                                    send_abstract_payload(
+                                        &sock_v4,
+                                        sock_v6.as_ref(),
+                                        &mut peers,
+                                        &self_peer_id,
+                                        &pid,
+                                        class,
+                                        &payload,
+                                        &mut next_msg_id,
+                                    )
+                                    .await;
+                                }
+                            }
+                            _ => {}
                         }
                     }
 
@@ -1237,6 +1276,75 @@ async fn send_speedtest_pkt(
             }
         }
         ActiveRoute::Probing => {}
+    }
+}
+
+/// Fast batched sender for streaming video/FEC shards: resolves route ONCE per frame
+/// and yields every 16 packets so Windows SO_SNDBUF & peer recv buffers never overflow.
+#[allow(clippy::too_many_arguments)]
+async fn send_batch_payloads(
+    sock_v4: &UdpSocket,
+    sock_v6: Option<&Arc<UdpSocket>>,
+    peers: &mut HashMap<String, PeerLink>,
+    self_peer_id: &str,
+    dst_peer_id: &str,
+    class: TrafficClass,
+    payloads: &[Vec<u8>],
+) {
+    if payloads.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let route = select_route(peers, dst_peer_id, now);
+    let target_addr = match &route {
+        ActiveRoute::Direct { addr, .. } => Some((*addr, false)),
+        ActiveRoute::Relay { via_peer_id } => peers
+            .get(via_peer_id)
+            .and_then(|r| r.best_direct_path_readonly(now))
+            .map(|(a, _, _)| (a, true)),
+        ActiveRoute::Probing => None,
+    };
+    let Some((addr, is_relay)) = target_addr else {
+        return;
+    };
+
+    let mut total_bytes = 0usize;
+    for (idx, payload) in payloads.iter().enumerate() {
+        let inner = Frame {
+            kind: FrameKind::Data,
+            class,
+            flags: 0,
+            seq: idx as u64,
+            src: self_peer_id.to_string(),
+            dst: dst_peer_id.to_string(),
+            payload: payload.clone(),
+        }
+        .encode();
+        let wire = if is_relay {
+            Frame {
+                kind: FrameKind::Relay,
+                class,
+                flags: 0,
+                seq: idx as u64,
+                src: self_peer_id.to_string(),
+                dst: dst_peer_id.to_string(),
+                payload: inner,
+            }
+            .encode()
+        } else {
+            inner
+        };
+        if send_udp_dual(sock_v4, sock_v6, &wire, addr).await {
+            total_bytes += wire.len();
+        }
+        if (idx + 1) % 16 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    if total_bytes > 0 {
+        if let Some(l) = peers.get_mut(dst_peer_id) {
+            l.stats.record_tx(total_bytes);
+        }
     }
 }
 

@@ -354,6 +354,12 @@ fn run_host_loop(
     let mut loss_pct: f32 = 0.0;
     let mut frame_id: u32 = 1;
     let mut last_encode_at = Instant::now();
+    let mut stat_at = Instant::now();
+    let mut stat_cap_frames: u32 = 0;
+    let mut stat_enc_frames: u32 = 0;
+    let mut stat_enc_us: u64 = 0;
+    let mut stat_bytes: u64 = 0;
+    let mut stat_pkts: u64 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -662,11 +668,16 @@ fn run_host_loop(
         }
 
         if let Some(tex) = tex_to_encode {
+            stat_cap_frames += 1;
             last_encode_at = Instant::now();
+            let enc_t0 = Instant::now();
             match enc.encode_frame(&tex, need_idr) {
                 Ok(pkts) => {
+                    stat_enc_us += enc_t0.elapsed().as_micros() as u64;
                     let (fec_pct, min_parity) = adaptive_fec_params(loss_pct);
                     for pkt in pkts {
+                        stat_enc_frames += 1;
+                        stat_bytes += pkt.data.len() as u64;
                         if pkt.is_idr {
                             need_idr = false;
                         }
@@ -680,14 +691,13 @@ fn run_host_loop(
                             fec_pct,
                             min_parity,
                         );
-                        for shard in shards {
-                            for v_pid in viewers.keys() {
-                                let _ = bulk_cmd_tx.send(KernelCmd::SendData {
-                                    dst_peer_id: v_pid.clone(),
-                                    class: TrafficClass::Stream,
-                                    payload: shard.clone(),
-                                });
-                            }
+                        stat_pkts += shards.len() as u64;
+                        for v_pid in viewers.keys() {
+                            let _ = bulk_cmd_tx.send(KernelCmd::SendDataBatch {
+                                dst_peer_id: v_pid.clone(),
+                                class: TrafficClass::Stream,
+                                payloads: shards.clone(),
+                            });
                         }
                     }
                 }
@@ -697,8 +707,46 @@ fn run_host_loop(
                 }
             }
         }
+
+        if stat_at.elapsed() >= Duration::from_secs(2) {
+            let secs = stat_at.elapsed().as_secs_f32().max(0.1);
+            let avg_enc_ms = if stat_enc_frames > 0 {
+                (stat_enc_us as f32 / stat_enc_frames as f32) / 1000.0
+            } else {
+                0.0
+            };
+            let avg_kb = if stat_enc_frames > 0 {
+                (stat_bytes as f32 / stat_enc_frames as f32) / 1024.0
+            } else {
+                0.0
+            };
+            let mbps = (stat_bytes as f32 * 8.0) / secs / 1_000_000.0;
+            logger::info(
+                "remote-stat",
+                format!(
+                    "host: cap={:.0}fps enc={:.0}fps avg_enc={:.1}ms avg_frame={:.1}KB rate={:.1}Mbps pkts={:.0}/s viewers={}",
+                    stat_cap_frames as f32 / secs,
+                    stat_enc_frames as f32 / secs,
+                    avg_enc_ms,
+                    avg_kb,
+                    mbps,
+                    stat_pkts as f32 / secs,
+                    viewers.len()
+                ),
+            );
+            stat_at = Instant::now();
+            stat_cap_frames = 0;
+            stat_enc_frames = 0;
+            stat_enc_us = 0;
+            stat_bytes = 0;
+            stat_pkts = 0;
+        }
     }
 
+    // Always notify all active viewers when host loop exits (even if stopped via stop_flag!).
+    for v_pid in viewers.keys() {
+        send_ctrl_to(&rt_cmd_tx, v_pid, &RemoteControlMsg::HostStopped);
+    }
     host_overlay.close();
 }
 

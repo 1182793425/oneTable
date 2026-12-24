@@ -1305,6 +1305,21 @@ impl OneTableApp {
                             self.set_status("连接中断，正在重连…", false);
                         }
                     }
+                    // Backup close: if host heartbeat flips remote_sharing -> false, close viewer cleanly.
+                    if peer_remote_sharing == Some(false) {
+                        let watching_this = self
+                            .remote_viewer
+                            .as_ref()
+                            .map(|v| v.host_peer_id == peer_id)
+                            .unwrap_or(false);
+                        if watching_this {
+                            if let Some(v) = self.remote_viewer.take() {
+                                v.stop();
+                            }
+                            self.sync_kernel_fast_sink();
+                            self.set_status("对方已停止桌面共享", false);
+                        }
+                    }
                 }
                 KernelEvent::NeedReconnectRefresh => {
                     if let Some(p2p) = &self.p2p {

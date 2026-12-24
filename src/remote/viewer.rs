@@ -1145,7 +1145,13 @@ mod win_view {
             let mut fec_rx = VideoFecReceiver::new();
             let mut rtt_ms: u32 = 20;
             let mut fps_counter: u32 = 0;
+            let mut rx_shard_counter: u64 = 0;
+            let mut dec_us_accum: u64 = 0;
+            let mut dec_frames_accum: u32 = 0;
+            let mut idr_req_counter: u32 = 0;
+            let mut h265_fallback_sent = false;
             let mut last_stat_at = Instant::now();
+            let mut last_log_at = Instant::now();
             let mut is_fullscreen = false;
             let mut saved_rect = RECT {
                 left: 100,
@@ -1233,10 +1239,10 @@ mod win_view {
                     got_work = true;
                     match cmd {
                         ViewerCmd::RawVideoShard(pkt) => {
+                            rx_shard_counter += 1;
                             for act in fec_rx.push_packet(&pkt, rtt_ms) {
                                 match act {
                                     RecvAction::FrameReady(frame) => {
-                                        fps_counter += 1;
                                         let need_new = decoder
                                             .as_ref()
                                             .map(|d| d.codec != frame.codec)
@@ -1248,19 +1254,43 @@ mod win_view {
                                                 callbacks.params.width,
                                                 callbacks.params.height,
                                             ) {
-                                                Ok(d) => decoder = Some(d),
+                                                Ok(d) => {
+                                                    decoder = Some(d);
+                                                    h265_fallback_sent = false;
+                                                }
                                                 Err(e) => {
-                                                    logger::error(
-                                                        "remote",
-                                                        format!("创建硬解码器失败：{e}"),
-                                                    );
+                                                    if frame.codec == VideoCodec::H265
+                                                        && !h265_fallback_sent
+                                                    {
+                                                        h265_fallback_sent = true;
+                                                        logger::warn(
+                                                            "remote",
+                                                            format!("本机缺少 H.265 解码器（{e}），自动切回 H.264"),
+                                                        );
+                                                        callbacks.params.codec = VideoCodec::H264;
+                                                        callbacks.menu_dirty = true;
+                                                        let _ = callbacks.ui_tx.send(
+                                                            ViewerUiAction::UpdateParams(
+                                                                callbacks.params.clone(),
+                                                            ),
+                                                        );
+                                                    } else if frame.codec != VideoCodec::H265 {
+                                                        logger::error(
+                                                            "remote",
+                                                            format!("创建硬解码器失败：{e}"),
+                                                        );
+                                                    }
                                                     continue;
                                                 }
                                             }
                                         }
                                         if let Some(ref mut dec) = decoder {
+                                            let dec_t0 = Instant::now();
                                             if let Ok(frames) = dec.decode_frame(&frame.data) {
+                                                dec_us_accum += dec_t0.elapsed().as_micros() as u64;
                                                 for f in frames {
+                                                    fps_counter += 1;
+                                                    dec_frames_accum += 1;
                                                     renderer.present_nv12(
                                                         &f.texture,
                                                         f.subresource_idx,
@@ -1272,6 +1302,7 @@ mod win_view {
                                         }
                                     }
                                     RecvAction::NeedIdr(reason) => {
+                                        idr_req_counter += 1;
                                         on_need_idr(reason);
                                     }
                                 }
@@ -1321,7 +1352,36 @@ mod win_view {
                 }
 
                 if let Some(RecvAction::NeedIdr(reason)) = fec_rx.poll_timeout(rtt_ms) {
+                    idr_req_counter += 1;
                     on_need_idr(reason);
+                }
+
+                if last_log_at.elapsed() >= Duration::from_secs(2) {
+                    let secs = last_log_at.elapsed().as_secs_f32().max(0.1);
+                    let avg_dec_ms = if dec_frames_accum > 0 {
+                        (dec_us_accum as f32 / dec_frames_accum as f32) / 1000.0
+                    } else {
+                        0.0
+                    };
+                    logger::info(
+                        "remote-stat",
+                        format!(
+                            "viewer: dec={:.0}fps avg_dec={:.1}ms rx_pkts={:.0}/s fec_ok={} fec_rec={} dropped={} idr_req={} rtt={}ms",
+                            dec_frames_accum as f32 / secs,
+                            avg_dec_ms,
+                            rx_shard_counter as f32 / secs,
+                            fec_rx.frames_delivered,
+                            fec_rx.frames_recovered_fec,
+                            fec_rx.frames_dropped,
+                            idr_req_counter,
+                            rtt_ms,
+                        ),
+                    );
+                    last_log_at = Instant::now();
+                    rx_shard_counter = 0;
+                    dec_us_accum = 0;
+                    dec_frames_accum = 0;
+                    idr_req_counter = 0;
                 }
 
                 if last_stat_at.elapsed() >= Duration::from_secs(1) {

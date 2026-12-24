@@ -12,7 +12,7 @@
 //!   `RequestIdr` based on RTT so loss bursts never trigger IDR storms.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     time::{Duration, Instant},
 };
 
@@ -284,9 +284,10 @@ impl FrameAssembly {
     }
 }
 
-/// Stateful per-stream video FEC receiver with IDR recovery throttling.
+/// Stateful per-stream video FEC receiver with a 3-frame concurrent reassembly window
+/// (tolerates cross-frame UDP reordering at 60–120 FPS without false IDR resets).
 pub struct VideoFecReceiver {
-    current: Option<FrameAssembly>,
+    in_flight: BTreeMap<u32, FrameAssembly>,
     next_expected_frame: u32,
     waiting_for_idr: bool,
     last_idr_req: Option<Instant>,
@@ -304,7 +305,7 @@ impl Default for VideoFecReceiver {
 impl VideoFecReceiver {
     pub fn new() -> Self {
         Self {
-            current: None,
+            in_flight: BTreeMap::new(),
             next_expected_frame: 1,
             waiting_for_idr: true,
             last_idr_req: None,
@@ -315,7 +316,7 @@ impl VideoFecReceiver {
     }
 
     pub fn reset_for_idr(&mut self) {
-        self.current = None;
+        self.in_flight.clear();
         self.waiting_for_idr = true;
     }
 
@@ -335,7 +336,7 @@ impl VideoFecReceiver {
             return actions;
         }
 
-        // Drop stale frames behind our delivered window.
+        // Drop stale frames behind our already-delivered window.
         if hdr.frame_id < self.next_expected_frame {
             return actions;
         }
@@ -348,36 +349,17 @@ impl VideoFecReceiver {
             VideoCodec::H264
         };
 
-        // If a newer frame arrived before the current one finished, drop the incomplete old frame.
-        if let Some(cur) = &self.current {
-            if hdr.frame_id > cur.frame_id {
-                self.frames_dropped += 1;
-                self.current = None;
-                self.waiting_for_idr = true;
-                if self.should_request_idr(now, rtt_ms) {
-                    self.last_idr_req = Some(now);
-                    actions.push(RecvAction::NeedIdr("frame_incomplete"));
-                }
-            }
-        }
-
-        // If we skipped one or more frame IDs completely, require an IDR.
-        if hdr.frame_id > self.next_expected_frame && !is_idr {
-            self.frames_dropped += (hdr.frame_id - self.next_expected_frame) as u64;
-            self.next_expected_frame = hdr.frame_id;
-            self.waiting_for_idr = true;
-            if self.should_request_idr(now, rtt_ms) {
-                self.last_idr_req = Some(now);
-                actions.push(RecvAction::NeedIdr("frame_gap"));
-            }
-        }
-
         // While waiting for IDR, ignore non-IDR packets completely to avoid decoding artifacts.
         if self.waiting_for_idr && !is_idr {
             return actions;
         }
 
-        let asm = self.current.get_or_insert_with(|| FrameAssembly {
+        // If an IDR arrives, discard any stale older partial frames immediately.
+        if is_idr {
+            self.in_flight.retain(|&fid, _| fid >= hdr.frame_id);
+        }
+
+        let asm = self.in_flight.entry(hdr.frame_id).or_insert_with(|| FrameAssembly {
             frame_id: hdr.frame_id,
             frame_len: hdr.frame_len as usize,
             is_idr,
@@ -396,30 +378,100 @@ impl VideoFecReceiver {
         });
         blk.insert(hdr.shard_idx as usize, (hdr.flags & VFLAG_PARITY) != 0, body);
 
-        if let Some(frame) = asm.try_finish() {
+        // Check if the frame we just updated is complete.
+        let finished = self
+            .in_flight
+            .get(&hdr.frame_id)
+            .and_then(|a| a.try_finish());
+
+        if let Some(frame) = finished {
+            self.in_flight.remove(&hdr.frame_id);
+
+            // If an older incomplete frame is still stuck ahead of a newly completed P-frame,
+            // drop the older frame and request IDR (cannot decode P-frame across a gap).
+            let has_older_gap =
+                !frame.is_idr && frame.frame_id > self.next_expected_frame;
+            if has_older_gap {
+                let stale_ids: Vec<u32> = self
+                    .in_flight
+                    .keys()
+                    .copied()
+                    .filter(|&id| id < frame.frame_id)
+                    .collect();
+                self.frames_dropped += (frame.frame_id - self.next_expected_frame) as u64;
+                for id in stale_ids {
+                    self.in_flight.remove(&id);
+                }
+                self.next_expected_frame = frame.frame_id.wrapping_add(1);
+                self.waiting_for_idr = true;
+                if self.should_request_idr(now, rtt_ms) {
+                    self.last_idr_req = Some(now);
+                    actions.push(RecvAction::NeedIdr("frame_gap"));
+                }
+                return actions;
+            }
+
+            // Deliver in order!
             self.next_expected_frame = frame.frame_id.wrapping_add(1);
             if frame.is_idr {
                 self.waiting_for_idr = false;
+                // Clean up any frames older than this IDR.
+                self.in_flight.retain(|&fid, _| fid > frame.frame_id);
             }
             self.frames_delivered += 1;
             if frame.fec_recovered {
                 self.frames_recovered_fec += 1;
             }
-            self.current = None;
             actions.push(RecvAction::FrameReady(frame));
+
+            // Drain any subsequent already-completed frames in strict frame_id order.
+            while let Some(next_frame) = self
+                .in_flight
+                .get(&self.next_expected_frame)
+                .and_then(|a| a.try_finish())
+            {
+                self.in_flight.remove(&self.next_expected_frame);
+                self.next_expected_frame = next_frame.frame_id.wrapping_add(1);
+                self.frames_delivered += 1;
+                if next_frame.fec_recovered {
+                    self.frames_recovered_fec += 1;
+                }
+                actions.push(RecvAction::FrameReady(next_frame));
+            }
+        }
+
+        // Cap concurrent in-flight frames to 3 so memory stays bounded.
+        while self.in_flight.len() > 3 {
+            if let Some((&oldest_id, _)) = self.in_flight.iter().next() {
+                self.in_flight.remove(&oldest_id);
+                self.frames_dropped += 1;
+                if oldest_id >= self.next_expected_frame {
+                    self.next_expected_frame = oldest_id.wrapping_add(1);
+                    self.waiting_for_idr = true;
+                    if self.should_request_idr(now, rtt_ms) {
+                        self.last_idr_req = Some(now);
+                        actions.push(RecvAction::NeedIdr("window_overflow"));
+                    }
+                }
+            }
         }
 
         actions
     }
 
-    /// Expires stalled partial frames after a bounded wait (`max(20ms, rtt/2)`).
+    /// Expires stalled partial frames after a bounded wait (`max(35ms, rtt)`).
     pub fn poll_timeout(&mut self, rtt_ms: u32) -> Option<RecvAction> {
         let now = Instant::now();
-        let max_wait = Duration::from_millis((rtt_ms as u64 / 2).clamp(20, 80));
-        if let Some(cur) = &self.current {
-            if now.duration_since(cur.first_rx) >= max_wait {
-                self.next_expected_frame = cur.frame_id.wrapping_add(1);
-                self.current = None;
+        let max_wait = Duration::from_millis((rtt_ms as u64).clamp(35, 120));
+        let oldest = self
+            .in_flight
+            .iter()
+            .next()
+            .map(|(&id, asm)| (id, asm.first_rx));
+        if let Some((oldest_id, first_rx)) = oldest {
+            if now.duration_since(first_rx) >= max_wait {
+                self.in_flight.remove(&oldest_id);
+                self.next_expected_frame = oldest_id.wrapping_add(1);
                 self.frames_dropped += 1;
                 self.waiting_for_idr = true;
                 if self.should_request_idr(now, rtt_ms) {
