@@ -634,7 +634,11 @@ fn run_host_loop(
                     }
                 }
                 HostCtrl::UpdateLossPct(l) => {
-                    loss_pct = l;
+                    // The kernel's loss figure is a 20-probe sliding window of heartbeat pings, so a
+                    // SINGLE lost ping reads as exactly 5.0% and lingers ~20s. That one stale ping was
+                    // collapsing a healthy 20 Mbps stream to 2 Mbps within seconds (and adding 30% FEC).
+                    // Only react once at least two probes were lost (> 5%).
+                    loss_pct = if l <= 5.0 { 0.0 } else { l };
                 }
                 HostCtrl::Stop => {
                     for v_pid in viewers.keys() {
