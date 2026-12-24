@@ -18,7 +18,8 @@ use directories::ProjectDirs;
 const MAX_LINES: usize = 1500;
 
 struct LogStore {
-    lines: VecDeque<String>,
+    lines: VecDeque<(u64, String)>,
+    next_seq: u64,
     file_path: Option<PathBuf>,
 }
 
@@ -29,10 +30,16 @@ fn log_file_path() -> Option<PathBuf> {
     Some(dirs.config_dir().join("session.log"))
 }
 
+pub fn shared_log_file_path() -> Option<PathBuf> {
+    let dirs = ProjectDirs::from("io", "onetable", "oneTable")?;
+    Some(dirs.config_dir().join("peers_session.log"))
+}
+
 fn store() -> &'static Mutex<LogStore> {
     STORE.get_or_init(|| {
         Mutex::new(LogStore {
             lines: VecDeque::with_capacity(256),
+            next_seq: 1,
             file_path: log_file_path(),
         })
     })
@@ -60,9 +67,13 @@ pub fn init_and_clear() {
 pub fn clear_all() {
     if let Ok(mut g) = store().lock() {
         g.lines.clear();
+        g.next_seq = 1;
         if let Some(ref p) = g.file_path {
             let _ = fs::remove_file(p);
         }
+    }
+    if let Some(p) = shared_log_file_path() {
+        let _ = fs::remove_file(p);
     }
 }
 
@@ -72,7 +83,9 @@ fn push(level: &str, scope: &str, msg: impl AsRef<str>) {
         if g.lines.len() >= MAX_LINES {
             g.lines.pop_front();
         }
-        g.lines.push_back(line.clone());
+        let seq = g.next_seq;
+        g.next_seq += 1;
+        g.lines.push_back((seq, line.clone()));
         if let Some(ref p) = g.file_path {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -81,6 +94,46 @@ fn push(level: &str, scope: &str, msg: impl AsRef<str>) {
                 let _ = writeln!(f, "{line}");
             }
         }
+    }
+}
+
+/// Returns `(new_cursor_seq, lines)` for all log entries with `seq > after_seq`,
+/// capped to the latest `max_lines` entries so sync packets stay compact.
+pub fn lines_since(after_seq: u64, max_lines: usize) -> (u64, Vec<String>) {
+    let Ok(g) = store().lock() else {
+        return (after_seq, Vec::new());
+    };
+    let latest_seq = g.next_seq.saturating_sub(1);
+    let mut matched: Vec<String> = g
+        .lines
+        .iter()
+        .filter(|(seq, _)| *seq > after_seq)
+        .map(|(_, line)| line.clone())
+        .collect();
+    if matched.len() > max_lines {
+        let skip = matched.len() - max_lines;
+        matched.drain(0..skip);
+    }
+    (latest_seq.max(after_seq), matched)
+}
+
+/// Returns the most recent `limit` local log lines for display in the Logs tab.
+pub fn recent_lines(limit: usize) -> Vec<String> {
+    let Ok(g) = store().lock() else {
+        return Vec::new();
+    };
+    let len = g.lines.len();
+    let skip = len.saturating_sub(limit);
+    g.lines.iter().skip(skip).map(|(_, l)| l.clone()).collect()
+}
+
+/// Writes the combined multi-peer diagnostic log snapshot to `peers_session.log` on disk.
+pub fn write_shared_snapshot(content: &str) {
+    if let Some(p) = shared_log_file_path() {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(p, content);
     }
 }
 
@@ -108,7 +161,7 @@ pub fn export_report(context_summary: &str) -> (usize, String) {
     let mut err_count = 0usize;
     let lines: Vec<String> = store()
         .lock()
-        .map(|g| g.lines.iter().cloned().collect())
+        .map(|g| g.lines.iter().map(|(_, l)| l.clone()).collect())
         .unwrap_or_default();
 
     let mut errs = Vec::new();

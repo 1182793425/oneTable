@@ -16,6 +16,10 @@ fn default_chat_font_size() -> f32 {
     15.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalConfig {
     #[serde(default)]
@@ -34,6 +38,8 @@ pub struct LocalConfig {
     pub chat_dnd: bool,
     #[serde(default)]
     pub allow_multi_instance: bool,
+    #[serde(default = "default_true")]
+    pub share_logs: bool,
     #[serde(default)]
     pub window_pos: Option<[f32; 2]>,
 }
@@ -48,6 +54,7 @@ impl Default for LocalConfig {
             chat_font_size: default_chat_font_size(),
             chat_dnd: false,
             allow_multi_instance: false,
+            share_logs: true,
             window_pos: None,
         }
     }

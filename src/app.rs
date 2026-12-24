@@ -34,6 +34,7 @@ use crate::{
 };
 
 const CHAT_MAGIC: &[u8; 4] = b"OTCH";
+const LOG_MAGIC: &[u8; 4] = b"OTLG";
 const ROW_H: f32 = 28.0;
 const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
@@ -68,6 +69,31 @@ enum HomeTab {
 enum RoomTab {
     Members,
     Chat,
+    Logs,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SharedLogPacket {
+    name: String,
+    version: String,
+    nat: String,
+    local_ips: Vec<String>,
+    virtual_ip: Option<String>,
+    peers_brief: Vec<String>,
+    full_sync: bool,
+    lines: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct PeerSharedLog {
+    name: String,
+    version: String,
+    nat: String,
+    local_ips: Vec<String>,
+    virtual_ip: Option<String>,
+    peers_brief: Vec<String>,
+    updated_at_hms: String,
+    lines: std::collections::VecDeque<String>,
 }
 
 #[derive(Clone)]
@@ -123,6 +149,7 @@ struct ActiveRoom {
     peer_status: HashMap<String, PeerLinkStatus>,
     last_speedtest: HashMap<String, SpeedtestResult>,
     chat_messages: Vec<ChatMessage>,
+    peer_logs: HashMap<String, PeerSharedLog>,
 }
 
 pub struct OneTableApp {
@@ -152,6 +179,11 @@ pub struct OneTableApp {
     home_tab: HomeTab,
     room_tab: RoomTab,
     unread_chat: usize,
+    log_sync_seq: u64,
+    last_log_sync_at: std::time::Instant,
+    last_log_hb_at: std::time::Instant,
+    log_filter_peer: Option<String>,
+    synced_log_peers: std::collections::HashSet<String>,
 
     // Live signaling & smart transport kernel state
     signal: Option<SignalHandle>,
@@ -242,6 +274,11 @@ impl OneTableApp {
             home_tab: HomeTab::Server,
             room_tab: RoomTab::Members,
             unread_chat: 0,
+            log_sync_seq: 0,
+            last_log_sync_at: std::time::Instant::now(),
+            last_log_hb_at: std::time::Instant::now(),
+            log_filter_peer: None,
+            synced_log_peers: std::collections::HashSet::new(),
             signal: None,
             p2p: None,
             vlan: None,
@@ -663,12 +700,165 @@ impl OneTableApp {
         s
     }
 
+    fn build_shared_peer_logs_text(&self) -> String {
+        let Some(room) = &self.active_room else {
+            return String::new();
+        };
+        if room.peer_logs.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut entries: Vec<(&String, &PeerSharedLog)> = room.peer_logs.iter().collect();
+        entries.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        for (pid, pl) in entries {
+            out.push_str(&format!(
+                "\n================ 远端成员日志：{} ({}) ================\n",
+                pl.name, pid
+            ));
+            out.push_str(&format!(
+                "版本：v{} · NAT：{} · 更新于：{}\n",
+                pl.version, pl.nat, pl.updated_at_hms
+            ));
+            let ips = if pl.local_ips.is_empty() {
+                "—".to_string()
+            } else {
+                pl.local_ips.join(", ")
+            };
+            let vip = pl.virtual_ip.as_deref().unwrap_or("—");
+            out.push_str(&format!("本机地址：{ips} · 虚拟IP：{vip}\n"));
+            if !pl.peers_brief.is_empty() {
+                out.push_str("连接状态：\n");
+                for b in &pl.peers_brief {
+                    out.push_str(&format!("  - {b}\n"));
+                }
+            }
+            out.push_str(&format!("--- 远端事件（最近 {} 条）---\n", pl.lines.len()));
+            for l in pl.lines.iter().rev().take(120).rev() {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn build_local_log_packet(&self, full_sync: bool, lines: Vec<String>) -> Option<Vec<u8>> {
+        let room = self.active_room.as_ref()?;
+        let local_ips: Vec<String> = room
+            .self_peer
+            .candidates
+            .iter()
+            .map(|c| format!("[{}]{}", c.kind, c.addr))
+            .collect();
+        let mut peers_brief = Vec::new();
+        for p in &room.peers {
+            let pid = &p.identity.peer_id;
+            let name = &p.identity.display_name;
+            if let Some(st) = room.peer_status.get(pid) {
+                let mode_str = match &st.mode {
+                    LinkMode::Direct { channel } => channel.label_zh().to_string(),
+                    LinkMode::Relay { via_peer_id } => {
+                        let vname = room
+                            .peers
+                            .iter()
+                            .find(|x| &x.identity.peer_id == via_peer_id)
+                            .map(|x| x.identity.display_name.as_str())
+                            .unwrap_or(via_peer_id.as_str());
+                        format!("中继({vname})")
+                    }
+                    LinkMode::Probing => "探测中".to_string(),
+                };
+                let rtt_str = st
+                    .rtt_ms
+                    .map(|m| format!("{m}ms"))
+                    .unwrap_or_else(|| "--ms".to_string());
+                let ep = st.endpoint.as_deref().unwrap_or("—");
+                peers_brief.push(format!(
+                    "{name}: {mode_str} {rtt_str} 抖动{}ms 丢包{:.0}% ↑{:.1}Mbps ↓{:.1}Mbps ep={ep}",
+                    st.jitter_ms,
+                    st.loss_pct,
+                    (st.stats.tx_bps as f64 * 8.0) / 1_000_000.0,
+                    (st.stats.rx_bps as f64 * 8.0) / 1_000_000.0,
+                ));
+            } else {
+                peers_brief.push(format!("{name}: 未连接"));
+            }
+        }
+        let pkt = SharedLogPacket {
+            name: self.nickname.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            nat: room.local_nat.label_zh().to_string(),
+            local_ips,
+            virtual_ip: room.self_peer.identity.virtual_ip.clone(),
+            peers_brief,
+            full_sync,
+            lines,
+        };
+        let json = serde_json::to_vec(&pkt).ok()?;
+        let mut out = Vec::with_capacity(4 + json.len());
+        out.extend_from_slice(LOG_MAGIC);
+        out.extend_from_slice(&json);
+        Some(out)
+    }
+
+    fn poll_log_sharing(&mut self) {
+        if !self.config.share_logs {
+            return;
+        }
+        let (Some(room), Some(p2p)) = (&self.active_room, &self.p2p) else {
+            return;
+        };
+
+        // 1. Send a one-shot catch-up snapshot to newly connected peers so everyone has full history.
+        let mut new_connected: Vec<String> = Vec::new();
+        for (pid, st) in &room.peer_status {
+            if !matches!(st.mode, LinkMode::Probing) && !self.synced_log_peers.contains(pid) {
+                new_connected.push(pid.clone());
+            }
+        }
+        if !new_connected.is_empty() {
+            let recent = logger::recent_lines(60);
+            if let Some(payload) = self.build_local_log_packet(true, recent) {
+                for pid in new_connected {
+                    self.synced_log_peers.insert(pid.clone());
+                    p2p.send(pid, TrafficClass::Bulk, payload.clone());
+                }
+            }
+        }
+
+        // 2. Periodically broadcast incremental new log lines (every 2s) or IP/route heartbeat (every 6s).
+        if self.last_log_sync_at.elapsed() >= std::time::Duration::from_secs(2) {
+            self.last_log_sync_at = std::time::Instant::now();
+            let (new_seq, new_lines) = logger::lines_since(self.log_sync_seq, 40);
+            let hb_due = self.last_log_hb_at.elapsed() >= std::time::Duration::from_secs(6);
+            if !new_lines.is_empty() || hb_due {
+                self.log_sync_seq = new_seq;
+                self.last_log_hb_at = std::time::Instant::now();
+                if let Some(payload) = self.build_local_log_packet(false, new_lines) {
+                    p2p.broadcast(TrafficClass::Bulk, payload);
+                }
+            }
+        }
+    }
+
     fn extract_logs(&mut self, ctx: &egui::Context) {
         let ctx_summary = self.build_log_context();
-        let (err_cnt, report) = logger::export_report(&ctx_summary);
+        let (err_cnt, mut report) = logger::export_report(&ctx_summary);
+        let shared = self.build_shared_peer_logs_text();
+        if !shared.is_empty() {
+            report.push_str(&shared);
+        }
+        let peer_cnt = self
+            .active_room
+            .as_ref()
+            .map(|r| r.peer_logs.len())
+            .unwrap_or(0);
         ctx.copy_text(report);
         self.status_is_error = false;
-        self.status_text = format!("已提取日志到剪贴板（含 {err_cnt} 条错误/警告）");
+        self.status_text = if peer_cnt > 0 {
+            format!("已提取本机 + {peer_cnt} 位成员日志到剪贴板（含 {err_cnt} 条本机错误/警告）")
+        } else {
+            format!("已提取日志到剪贴板（含 {err_cnt} 条错误/警告）")
+        };
     }
 
     fn start_online_action(&mut self, ctx: &egui::Context, is_host: bool) {
@@ -840,7 +1030,10 @@ impl OneTableApp {
             peer_status: HashMap::new(),
             last_speedtest: HashMap::new(),
             chat_messages: Vec::new(),
+            peer_logs: HashMap::new(),
         });
+        self.synced_log_peers.clear();
+        self.log_filter_peer = None;
         self.direct_link_input.clear();
         self.room_tab = RoomTab::Members;
         self.unread_chat = 0;
@@ -1165,7 +1358,10 @@ impl OneTableApp {
                         peer_status: HashMap::new(),
                         last_speedtest: HashMap::new(),
                         chat_messages: Vec::new(),
+                        peer_logs: HashMap::new(),
                     });
+                    self.synced_log_peers.clear();
+                    self.log_filter_peer = None;
                     self.room_tab = RoomTab::Members;
                     self.unread_chat = 0;
                     self.chat_input.clear();
@@ -1576,6 +1772,42 @@ impl OneTableApp {
                                     self.is_foreground(),
                                     NotifyKind::ChatMessage { sender, text },
                                 );
+                            }
+                        }
+                    } else if payload.len() > 4 && &payload[0..4] == LOG_MAGIC {
+                        if let Ok(pkt) = serde_json::from_slice::<SharedLogPacket>(&payload[4..]) {
+                            let mut updated = false;
+                            if let Some(room) = &mut self.active_room {
+                                let entry = room
+                                    .peer_logs
+                                    .entry(from_peer_id.clone())
+                                    .or_default();
+                                entry.name = pkt.name;
+                                entry.version = pkt.version;
+                                entry.nat = pkt.nat;
+                                entry.local_ips = pkt.local_ips;
+                                entry.virtual_ip = pkt.virtual_ip;
+                                entry.peers_brief = pkt.peers_brief;
+                                entry.updated_at_hms = now_hms();
+                                if pkt.full_sync && entry.lines.is_empty() {
+                                    for l in pkt.lines {
+                                        entry.lines.push_back(l);
+                                    }
+                                } else {
+                                    for l in pkt.lines {
+                                        if entry.lines.back().map(|x| x.as_str()) != Some(l.as_str()) {
+                                            entry.lines.push_back(l);
+                                        }
+                                    }
+                                }
+                                while entry.lines.len() > 400 {
+                                    entry.lines.pop_front();
+                                }
+                                updated = true;
+                            }
+                            if updated {
+                                let snap = self.build_shared_peer_logs_text();
+                                logger::write_shared_snapshot(&snap);
                             }
                         }
                     }
@@ -3069,6 +3301,66 @@ impl OneTableApp {
                             self.unread_chat = 0;
                         }
 
+                        let peer_log_cnt = self
+                            .active_room
+                            .as_ref()
+                            .map(|r| r.peer_logs.len() + 1)
+                            .unwrap_or(1);
+                        let l_active = self.room_tab == RoomTab::Logs;
+                        let l_btn = egui::Button::new(
+                            egui::RichText::new(format!("日志（{peer_log_cnt}）"))
+                                .size(12.0)
+                                .strong()
+                                .color(if l_active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(63, 63, 70)
+                                }),
+                        )
+                        .fill(if l_active {
+                            egui::Color32::from_rgb(37, 99, 235)
+                        } else {
+                            egui::Color32::from_rgb(244, 244, 245)
+                        })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::vec2(76.0, 26.0));
+                        if ui.add(l_btn).clicked() {
+                            self.room_tab = RoomTab::Logs;
+                        }
+
+                        if self.room_tab == RoomTab::Logs {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized([68.0, 22.0], egui::Button::new("复制全部"))
+                                        .on_hover_text("复制本机与所有共享成员的完整 IP、路由及诊断日志")
+                                        .clicked()
+                                    {
+                                        export_logs_clicked = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    let share_on = self.config.share_logs;
+                                    let share_lbl = if share_on { "共享：开" } else { "共享：关" };
+                                    let share_btn = egui::Button::new(
+                                        egui::RichText::new(share_lbl).size(11.5).color(if share_on {
+                                            egui::Color32::from_rgb(22, 163, 74)
+                                        } else {
+                                            egui::Color32::from_rgb(113, 113, 122)
+                                        }),
+                                    );
+                                    if ui
+                                        .add_sized([64.0, 22.0], share_btn)
+                                        .on_hover_text("默认开启：加密共享本机 IP、网络拓扑与运行日志给房间成员")
+                                        .clicked()
+                                    {
+                                        self.config.share_logs = !share_on;
+                                        self.config.save();
+                                    }
+                                },
+                            );
+                        }
+
                         if self.room_tab == RoomTab::Chat {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -3732,7 +4024,7 @@ impl OneTableApp {
                                 ui.add_space(4.0);
                             }
                         });
-                } else {
+                } else if self.room_tab == RoomTab::Chat {
                     let chat_msgs: Vec<ChatMessage> = self
                         .active_room
                         .as_ref()
@@ -3867,6 +4159,207 @@ impl OneTableApp {
                             }
                         },
                     );
+                } else {
+                    // RoomTab::Logs — Live multi-member shared diagnostics & IP/route viewer
+                    let peer_logs_snap: Vec<(String, PeerSharedLog)> = self
+                        .active_room
+                        .as_ref()
+                        .map(|r| {
+                            let mut v: Vec<(String, PeerSharedLog)> = r
+                                .peer_logs
+                                .iter()
+                                .map(|(k, val)| (k.clone(), val.clone()))
+                                .collect();
+                            v.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+                            v
+                        })
+                        .unwrap_or_default();
+
+                    let local_ips_str = self
+                        .active_room
+                        .as_ref()
+                        .map(|r| {
+                            r.self_peer
+                                .candidates
+                                .iter()
+                                .map(|c| format!("[{}]{}", c.kind, c.addr))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    let local_nat_str = self
+                        .active_room
+                        .as_ref()
+                        .map(|r| r.local_nat.label_zh().to_string())
+                        .unwrap_or_else(|| "未知".to_string());
+                    let local_vip_str = self
+                        .active_room
+                        .as_ref()
+                        .and_then(|r| r.self_peer.identity.virtual_ip.clone())
+                        .unwrap_or_else(|| "—".to_string());
+
+                    // Member selector chips
+                    ui.horizontal_wrapped(|ui| {
+                        let sel_all = self.log_filter_peer.is_none();
+                        if ui.selectable_label(sel_all, "全部成员").clicked() {
+                            self.log_filter_peer = None;
+                        }
+                        let sel_me = self.log_filter_peer.as_deref() == Some("__self__");
+                        if ui
+                            .selectable_label(sel_me, format!("本机 ({my_name})"))
+                            .clicked()
+                        {
+                            self.log_filter_peer = Some("__self__".to_string());
+                        }
+                        for (pid, pl) in &peer_logs_snap {
+                            let sel = self.log_filter_peer.as_deref() == Some(pid.as_str());
+                            if ui.selectable_label(sel, &pl.name).clicked() {
+                                self.log_filter_peer = Some(pid.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    // Selected member network/IP summary box
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(247, 247, 248))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            match self.log_filter_peer.as_deref() {
+                                Some("__self__") => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "本机 {my_name} · v{} · NAT：{local_nat_str} · 虚拟IP：{local_vip_str}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .size(11.5)
+                                        .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "地址：{}",
+                                            if local_ips_str.is_empty() { "探测中…" } else { &local_ips_str }
+                                        ))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(egui::Color32::from_rgb(82, 82, 91)),
+                                    );
+                                }
+                                Some(pid) => {
+                                    if let Some((_, pl)) = peer_logs_snap.iter().find(|(k, _)| k == pid) {
+                                        let ips = if pl.local_ips.is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            pl.local_ips.join(", ")
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · v{} · NAT：{} · 虚拟IP：{} · 更新：{}",
+                                                pl.name,
+                                                pl.version,
+                                                pl.nat,
+                                                pl.virtual_ip.as_deref().unwrap_or("—"),
+                                                pl.updated_at_hms
+                                            ))
+                                            .size(11.5)
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!("地址：{ips}"))
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(82, 82, 91)),
+                                        );
+                                        if !pl.peers_brief.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(pl.peers_brief.join("  |  "))
+                                                    .size(10.5)
+                                                    .monospace()
+                                                    .color(egui::Color32::from_rgb(100, 116, 139)),
+                                            );
+                                        }
+                                    }
+                                }
+                                None => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "已同步 {} 位成员日志（含本机 IP/NAT/路由，同时写入本地 peers_session.log）",
+                                            peer_logs_snap.len() + 1
+                                        ))
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(82, 82, 91)),
+                                    );
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+
+                    let scroll_h = ui.available_height().max(120.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("shared_logs_scroll")
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            let mut display_lines: Vec<(String, String)> = Vec::new();
+                            match self.log_filter_peer.as_deref() {
+                                Some("__self__") => {
+                                    for l in logger::recent_lines(200) {
+                                        display_lines.push((my_name.clone(), l));
+                                    }
+                                }
+                                Some(pid) => {
+                                    if let Some((_, pl)) = peer_logs_snap.iter().find(|(k, _)| k == pid) {
+                                        for l in &pl.lines {
+                                            display_lines.push((pl.name.clone(), l.clone()));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    for l in logger::recent_lines(80) {
+                                        display_lines.push((my_name.clone(), l));
+                                    }
+                                    for (_, pl) in &peer_logs_snap {
+                                        let len = pl.lines.len();
+                                        for l in pl.lines.iter().skip(len.saturating_sub(80)) {
+                                            display_lines.push((pl.name.clone(), l.clone()));
+                                        }
+                                    }
+                                    display_lines.sort_by(|a, b| a.1.cmp(&b.1));
+                                }
+                            }
+
+                            if display_lines.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("暂无日志记录…")
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(161, 161, 170)),
+                                );
+                            } else {
+                                let show_prefix = self.log_filter_peer.is_none();
+                                for (who, line) in &display_lines {
+                                    let color = if line.contains("[ERROR]") {
+                                        egui::Color32::from_rgb(220, 38, 38)
+                                    } else if line.contains("[WARN]") {
+                                        egui::Color32::from_rgb(217, 119, 6)
+                                    } else {
+                                        egui::Color32::from_rgb(55, 65, 81)
+                                    };
+                                    let text = if show_prefix {
+                                        format!("[{who}] {line}")
+                                    } else {
+                                        line.clone()
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(text)
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(color),
+                                    );
+                                }
+                            }
+                        });
                 }
             });
 
@@ -4150,7 +4643,7 @@ impl OneTableApp {
                                             .color(egui::Color32::from_rgb(24, 24, 27)),
                                     );
                                     ui.label(
-                                        egui::RichText::new("启动与关闭时自动清空")
+                                        egui::RichText::new("默认房间内加密共享，关闭自动清空")
                                             .size(11.0)
                                             .color(egui::Color32::from_rgb(113, 113, 122)),
                                     );
@@ -4160,12 +4653,25 @@ impl OneTableApp {
                                     |ui| {
                                         if ui
                                             .add_sized(
-                                                [82.0, ROW_H],
+                                                [72.0, ROW_H],
                                                 egui::Button::new("提取日志"),
                                             )
                                             .clicked()
                                         {
                                             export_logs_clicked = true;
+                                        }
+                                        let share_on = self.config.share_logs;
+                                        let share_btn = egui::Button::new(
+                                            egui::RichText::new(if share_on { "共享：开" } else { "共享：关" })
+                                                .color(if share_on {
+                                                    egui::Color32::from_rgb(22, 163, 74)
+                                                } else {
+                                                    egui::Color32::from_rgb(82, 82, 91)
+                                                }),
+                                        );
+                                        if ui.add_sized([68.0, ROW_H], share_btn).clicked() {
+                                            self.config.share_logs = !share_on;
+                                            self.config.save();
                                         }
                                     },
                                 );
@@ -4332,6 +4838,7 @@ impl eframe::App for OneTableApp {
         self.poll_signal_and_kernel(ctx);
         self.poll_vlan();
         self.poll_remote();
+        self.poll_log_sharing();
         self.poll_updater(ctx);
         self.poll_lobby();
         match self.page {
