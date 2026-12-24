@@ -30,6 +30,7 @@ use crate::{
     tray::{self, TrayEvent, TrayHandle},
     updater::{self, RemoteVersionInfo, UpdateEvent, UpdateHandle},
     vlan::{VlanSession, VLAN_MAGIC},
+    voice::{VoiceSession, VoiceSettings},
 };
 
 const CHAT_MAGIC: &[u8; 4] = b"OTCH";
@@ -39,8 +40,9 @@ const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [380.0, 310.0];
 const SETTINGS_SIZE: [f32; 2] = [380.0, 465.0];
-const ROOM_SIZE: [f32; 2] = [660.0, 560.0];
+const ROOM_SIZE: [f32; 2] = [720.0, 580.0];
 const COL_VIP_W: f32 = 76.0;
+const COL_VOICE_W: f32 = 52.0;
 const COL_REMOTE_W: f32 = 52.0;
 const COL_VLAN_W: f32 = 48.0;
 const COL_NAT_W: f32 = 104.0;
@@ -78,6 +80,7 @@ struct PeerLinkStatus {
     stats: TransferSnapshot,
     vlan_joined: bool,
     remote_sharing: bool,
+    voice_joined: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -161,6 +164,9 @@ pub struct OneTableApp {
     remote_viewer: Option<RemoteViewerSession>,
     remote_params: StreamParams,
     remote_allow_control: bool,
+    voice: Option<VoiceSession>,
+    voice_settings: VoiceSettings,
+    peer_voice_volumes: HashMap<String, f32>,
     active_room: Option<ActiveRoom>,
     connecting: bool,
     speedtesting_peer: Option<String>,
@@ -246,6 +252,9 @@ impl OneTableApp {
             remote_viewer: None,
             remote_params: StreamParams::default(),
             remote_allow_control: false,
+            voice: None,
+            voice_settings: VoiceSettings::default(),
+            peer_voice_volumes: HashMap::new(),
             active_room: None,
             connecting: false,
             speedtesting_peer: None,
@@ -287,18 +296,24 @@ impl OneTableApp {
         let Some(p2p) = &self.p2p else {
             return;
         };
+        let voice_fn = self.voice.as_ref().map(|v| v.fast_inbound_dispatcher());
         let vlan_fn = self.vlan.as_ref().map(|v| v.fast_inbound_dispatcher());
         let host_fn = self.remote_host.as_ref().map(|h| h.fast_ctrl_dispatcher());
         let viewer_fn = self
             .remote_viewer
             .as_ref()
             .map(|v| v.fast_video_dispatcher());
-        if vlan_fn.is_none() && host_fn.is_none() && viewer_fn.is_none() {
+        if voice_fn.is_none() && vlan_fn.is_none() && host_fn.is_none() && viewer_fn.is_none() {
             p2p.set_fast_data_sink(None);
             return;
         }
         p2p.set_fast_data_sink(Some(Arc::new(move |peer_id: &str, payload: &[u8]| {
-            // Priority #1: Virtual LAN game packets (`OTVL`) -> WinTun directly (<0.05ms, tray-safe)
+            // Priority #1: Real-time Voice (`OTVO`) & Virtual LAN (`OTVL`) -> direct, tray-safe (<0.05ms)
+            if let Some(ref vcf) = voice_fn {
+                if vcf(peer_id, payload) {
+                    return true;
+                }
+            }
             if let Some(ref vl) = vlan_fn {
                 if vl(peer_id, payload) {
                     return true;
@@ -316,6 +331,46 @@ impl OneTableApp {
             }
             false
         })));
+    }
+
+    fn toggle_voice(&mut self) {
+        if let Some(v) = self.voice.take() {
+            v.stop();
+            if let Some(p2p) = &self.p2p {
+                p2p.cmd(KernelCmd::SetVoiceJoined(false));
+            }
+            self.sync_kernel_fast_sink();
+            self.set_status("已退出语音频道", false);
+            return;
+        }
+        let Some(p2p) = &self.p2p else {
+            self.set_status("请先进入房间", true);
+            return;
+        };
+        match VoiceSession::start(
+            p2p.rt_cmd_tx.clone(),
+            self.voice_settings.clone(),
+            self.peer_voice_volumes.clone(),
+        ) {
+            Ok(sess) => {
+                self.voice = Some(sess);
+                p2p.cmd(KernelCmd::SetVoiceJoined(true));
+                self.sync_kernel_fast_sink();
+                self.set_status("已加入语音（已开启 RNNoise 降噪 + 回声消除）", false);
+            }
+            Err(e) => {
+                self.set_status(e, true);
+            }
+        }
+    }
+
+    fn stop_voice(&mut self) {
+        if let Some(v) = self.voice.take() {
+            v.stop();
+        }
+        if let Some(p2p) = &self.p2p {
+            p2p.cmd(KernelCmd::SetVoiceJoined(false));
+        }
     }
 
     fn stop_remote_all(&mut self) {
@@ -484,6 +539,7 @@ impl OneTableApp {
 
     fn request_real_exit(&mut self, ctx: &egui::Context) {
         self.allow_exit = true;
+        self.stop_voice();
         self.stop_remote_all();
         if let Some(mut v) = self.vlan.take() {
             v.stop();
@@ -945,6 +1001,7 @@ impl OneTableApp {
 
     fn leave_room(&mut self, ctx: &egui::Context) {
         self.speedtesting_peer = None;
+        self.stop_voice();
         self.stop_remote_all();
         self.stop_vlan_async();
         let is_direct = self.active_room.as_ref().map(|r| r.is_direct).unwrap_or(false);
@@ -1210,6 +1267,7 @@ impl OneTableApp {
                     }
                 }
                 SignalEvent::Kicked(reason) => {
+                    self.stop_voice();
                     self.stop_remote_all();
                     self.stop_vlan_async();
                     if let Some(p2p) = self.p2p.take() {
@@ -1251,6 +1309,7 @@ impl OneTableApp {
                     self.set_status(msg, true);
                 }
                 SignalEvent::Disconnected(reason) => {
+                    self.stop_voice();
                     self.stop_remote_all();
                     self.stop_vlan_async();
                     if let Some(p2p) = self.p2p.take() {
@@ -1320,6 +1379,7 @@ impl OneTableApp {
                     peer_has_ipv6,
                     peer_vlan_joined,
                     peer_remote_sharing,
+                    peer_voice_joined,
                 } => {
                     if let Some(room) = &mut self.active_room {
                         if let (Some(nat), Some(has_v6)) = (peer_nat, peer_has_ipv6) {
@@ -1344,6 +1404,11 @@ impl OneTableApp {
                             .get(&peer_id)
                             .map(|s| s.remote_sharing)
                             .unwrap_or(false);
+                        let prev_voice = room
+                            .peer_status
+                            .get(&peer_id)
+                            .map(|s| s.voice_joined)
+                            .unwrap_or(false);
                         let was_alive = room
                             .peer_status
                             .get(&peer_id)
@@ -1362,6 +1427,7 @@ impl OneTableApp {
                                 stats,
                                 vlan_joined: peer_vlan_joined.unwrap_or(prev_vlan),
                                 remote_sharing: peer_remote_sharing.unwrap_or(prev_remote),
+                                voice_joined: peer_voice_joined.unwrap_or(prev_voice),
                             },
                         );
                         if alive && !was_alive {
@@ -2641,6 +2707,28 @@ impl OneTableApp {
                     {
                         self.toggle_vlan(ctx);
                     }
+                    let voice_on = self.voice.is_some();
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(if voice_on {
+                                    "退出语音"
+                                } else {
+                                    "加入语音"
+                                })
+                                .color(if voice_on {
+                                    egui::Color32::from_rgb(22, 163, 74)
+                                } else {
+                                    egui::Color32::from_rgb(24, 24, 27)
+                                }),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text("加入/退出低延迟 P2P 实时语音（内置 RNNoise 降噪与回声消除）")
+                        .clicked()
+                    {
+                        self.toggle_voice();
+                    }
                     let share_on = self.remote_host.is_some();
                     if ui
                         .add(
@@ -2709,6 +2797,130 @@ impl OneTableApp {
                     .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| {
+                // Compact Voice Control Strip (shown when joined voice: mic gain, master volume, RNNoise & AEC toggles)
+                if self.voice.is_some() {
+                    let mut settings_changed = false;
+                    let self_lvl = self.voice.as_ref().map(|v| v.self_level()).unwrap_or(0.0);
+                    let self_spk = self
+                        .voice
+                        .as_ref()
+                        .map(|v| v.is_self_speaking())
+                        .unwrap_or(false);
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(240, 253, 244))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let mute_lbl = if self.voice_settings.mic_muted {
+                                    "已闭麦"
+                                } else if self_spk {
+                                    "讲话中"
+                                } else {
+                                    "开麦中"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(mute_lbl).size(11.5).color(
+                                                if self.voice_settings.mic_muted {
+                                                    egui::Color32::from_rgb(220, 38, 38)
+                                                } else if self_spk {
+                                                    egui::Color32::from_rgb(22, 163, 74)
+                                                } else {
+                                                    egui::Color32::from_rgb(24, 24, 27)
+                                                },
+                                            ),
+                                        )
+                                        .small(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.voice_settings.mic_muted = !self.voice_settings.mic_muted;
+                                    settings_changed = true;
+                                }
+
+                                // Live mini mic level meter
+                                let (bar_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(28.0, 6.0),
+                                    egui::Sense::hover(),
+                                );
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    bar_rect,
+                                    egui::CornerRadius::same(2),
+                                    egui::Color32::from_rgb(220, 224, 228),
+                                );
+                                let fill_w = (bar_rect.width() * (self_lvl * 3.5).clamp(0.0, 1.0))
+                                    .max(0.0);
+                                if fill_w > 0.5 {
+                                    let r = egui::Rect::from_min_size(
+                                        bar_rect.min,
+                                        egui::vec2(fill_w, bar_rect.height()),
+                                    );
+                                    p.rect_filled(
+                                        r,
+                                        egui::CornerRadius::same(2),
+                                        egui::Color32::from_rgb(22, 163, 74),
+                                    );
+                                }
+
+                                ui.label(egui::RichText::new("麦克风").size(11.5));
+                                let mut mic_pct =
+                                    (self.voice_settings.mic_volume * 100.0).round() as u32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut mic_pct, 0..=200)
+                                            .suffix("%")
+                                            .max_decimals(0),
+                                    )
+                                    .changed()
+                                {
+                                    self.voice_settings.mic_volume = (mic_pct as f32) / 100.0;
+                                    settings_changed = true;
+                                }
+
+                                ui.label(egui::RichText::new("总音量").size(11.5));
+                                let mut out_pct =
+                                    (self.voice_settings.master_volume * 100.0).round() as u32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut out_pct, 0..=200)
+                                            .suffix("%")
+                                            .max_decimals(0),
+                                    )
+                                    .changed()
+                                {
+                                    self.voice_settings.master_volume = (out_pct as f32) / 100.0;
+                                    settings_changed = true;
+                                }
+
+                                if ui
+                                    .checkbox(&mut self.voice_settings.enable_denoise, "智能降噪")
+                                    .on_hover_text("RNNoise 神经网络实时降噪（抑制键盘声/风扇声/环境底噪）")
+                                    .changed()
+                                {
+                                    settings_changed = true;
+                                }
+                                if ui
+                                    .checkbox(&mut self.voice_settings.enable_aec, "回声消除")
+                                    .on_hover_text("NLMS 自适应声学回声消除（外放防重音回声）")
+                                    .changed()
+                                {
+                                    settings_changed = true;
+                                }
+                            });
+                        });
+                    if settings_changed {
+                        if let Some(v) = &self.voice {
+                            v.update_settings(self.voice_settings.clone());
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                }
+
                 // Host remote-control status & approval banner (when sharing)
                 if let Some(host) = &mut self.remote_host {
                     let pending = host.pending_request.clone();
@@ -2972,6 +3184,14 @@ impl OneTableApp {
                                                 [COL_REMOTE_W, 16.0],
                                                 egui::Label::new(
                                                     egui::RichText::new("桌面")
+                                                        .size(11.0)
+                                                        .color(muted),
+                                                ),
+                                            );
+                                            ui.add_sized(
+                                                [COL_VOICE_W, 16.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new("语音")
                                                         .size(11.0)
                                                         .color(muted),
                                                 ),
@@ -3306,6 +3526,78 @@ impl OneTableApp {
                                                                 }),
                                                             ),
                                                         );
+                                                        let (voice_txt, voice_col) = if *is_me {
+                                                            if let Some(v) = &self.voice {
+                                                                if self.voice_settings.mic_muted {
+                                                                    (
+                                                                        "已闭麦",
+                                                                        egui::Color32::from_rgb(
+                                                                            217, 119, 6,
+                                                                        ),
+                                                                    )
+                                                                } else if v.is_self_speaking() {
+                                                                    (
+                                                                        "讲话中",
+                                                                        egui::Color32::from_rgb(
+                                                                            22, 163, 74,
+                                                                        ),
+                                                                    )
+                                                                } else {
+                                                                    (
+                                                                        "已加入",
+                                                                        egui::Color32::from_rgb(
+                                                                            15, 118, 110,
+                                                                        ),
+                                                                    )
+                                                                }
+                                                            } else {
+                                                                (
+                                                                    "未加入",
+                                                                    egui::Color32::from_rgb(
+                                                                        161, 161, 170,
+                                                                    ),
+                                                                )
+                                                            }
+                                                        } else {
+                                                            let p_speaking = self
+                                                                .voice
+                                                                .as_ref()
+                                                                .map(|v| v.is_peer_speaking(pid))
+                                                                .unwrap_or(false);
+                                                            let p_joined = pstat
+                                                                .map(|s| s.voice_joined)
+                                                                .unwrap_or(false);
+                                                            if p_speaking {
+                                                                (
+                                                                    "讲话中",
+                                                                    egui::Color32::from_rgb(
+                                                                        22, 163, 74,
+                                                                    ),
+                                                                )
+                                                            } else if p_joined {
+                                                                (
+                                                                    "已加入",
+                                                                    egui::Color32::from_rgb(
+                                                                        15, 118, 110,
+                                                                    ),
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    "未加入",
+                                                                    egui::Color32::from_rgb(
+                                                                        161, 161, 170,
+                                                                    ),
+                                                                )
+                                                            }
+                                                        };
+                                                        ui.add_sized(
+                                                            [COL_VOICE_W, 20.0],
+                                                            egui::Label::new(
+                                                                egui::RichText::new(voice_txt)
+                                                                    .size(11.0)
+                                                                    .color(voice_col),
+                                                            ),
+                                                        );
                                                         ui.add_sized(
                                                             [col_vip_w, 20.0],
                                                             egui::Label::new(
@@ -3332,6 +3624,47 @@ impl OneTableApp {
                                     let peer_sharing_menu =
                                         pstat.map(|s| s.remote_sharing).unwrap_or(false);
                                     row_resp.context_menu(|ui| {
+                                        // Per-peer voice volume slider (0%..200%) + quick mute
+                                        let cur_vol = self
+                                            .peer_voice_volumes
+                                            .get(pid)
+                                            .copied()
+                                            .unwrap_or(1.0);
+                                        let mut pct = (cur_vol * 100.0).round() as u32;
+                                        ui.label(
+                                            egui::RichText::new(format!("语音音量：{pct}%"))
+                                                .size(11.5)
+                                                .strong(),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut pct, 0..=200)
+                                                    .show_value(false),
+                                            )
+                                            .changed()
+                                        {
+                                            let nv = (pct as f32) / 100.0;
+                                            self.peer_voice_volumes.insert(pid.clone(), nv);
+                                            if let Some(v) = &self.voice {
+                                                v.set_peer_volume(pid, nv);
+                                            }
+                                        }
+                                        if ui
+                                            .button(if cur_vol <= 0.001 {
+                                                "恢复此人声音 (100%)"
+                                            } else {
+                                                "静音此人"
+                                            })
+                                            .clicked()
+                                        {
+                                            let nv = if cur_vol <= 0.001 { 1.0 } else { 0.0 };
+                                            self.peer_voice_volumes.insert(pid.clone(), nv);
+                                            if let Some(v) = &self.voice {
+                                                v.set_peer_volume(pid, nv);
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
                                         if peer_sharing_menu && ui.button("查看远程桌面").clicked()
                                         {
                                             watch_peer = Some((
@@ -3955,6 +4288,7 @@ impl eframe::App for OneTableApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_voice();
         self.stop_remote_all();
         if let Some(mut v) = self.vlan.take() {
             v.stop();

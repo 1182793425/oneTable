@@ -12,6 +12,7 @@ mod signal;
 mod tray;
 mod updater;
 mod vlan;
+mod voice;
 
 use eframe::egui;
 

@@ -96,6 +96,8 @@ pub enum KernelCmd {
     SetVlanJoined(bool),
     /// Updates local remote desktop sharing flag broadcast in Ping/Pong heartbeats.
     SetRemoteSharing(bool),
+    /// Updates local voice room membership flag broadcast in Ping/Pong heartbeats.
+    SetVoiceJoined(bool),
     /// Generic upload to a single peer (auto single-path or multi-path striped).
     SendData {
         dst_peer_id: String,
@@ -178,6 +180,7 @@ pub enum KernelEvent {
         peer_has_ipv6: Option<bool>,
         peer_vlan_joined: Option<bool>,
         peer_remote_sharing: Option<bool>,
+        peer_voice_joined: Option<bool>,
     },
     NeedReconnectRefresh,
     SpeedtestDone(SpeedtestResult),
@@ -530,7 +533,7 @@ fn emit_peer_state(
     link: &mut PeerLink,
     now: Instant,
     route: &ActiveRoute,
-    peer_net: Option<(NatKind, bool, bool, bool)>,
+    peer_net: Option<(NatKind, bool, bool, bool, bool)>,
     emit: &impl Fn(KernelEvent),
 ) {
     link.stats.maybe_roll(now);
@@ -550,6 +553,7 @@ fn emit_peer_state(
         peer_has_ipv6: peer_net.map(|x| x.1),
         peer_vlan_joined: peer_net.map(|x| x.2),
         peer_remote_sharing: peer_net.map(|x| x.3),
+        peer_voice_joined: peer_net.map(|x| x.4),
     });
 }
 
@@ -630,7 +634,9 @@ pub fn start_kernel(
             let mut local_nat_cur = NatKind::Unknown;
             let mut local_vlan_joined = false;
             let mut local_remote_sharing = false;
-            let mut peer_net_info: HashMap<String, (NatKind, bool, bool, bool)> = HashMap::new();
+            let mut local_voice_joined = false;
+            let mut peer_net_info: HashMap<String, (NatKind, bool, bool, bool, bool)> =
+                HashMap::new();
 
             let mut peers: HashMap<String, PeerLink> = HashMap::new();
             let mut peer_ciphers: HashMap<String, PeerCipher> = HashMap::new();
@@ -712,6 +718,10 @@ pub fn start_kernel(
                             KernelCmd::SetRemoteSharing(sharing) => {
                                 local_remote_sharing = sharing;
                                 logger::info("remote", if sharing { "已广播桌面共享状态" } else { "已停止桌面共享广播" });
+                            }
+                            KernelCmd::SetVoiceJoined(joined) => {
+                                local_voice_joined = joined;
+                                logger::info("voice", if joined { "已广播加入语音状态" } else { "已停止语音状态广播" });
                             }
                             KernelCmd::SendData {
                                 dst_peer_id,
@@ -844,6 +854,7 @@ pub fn start_kernel(
                                     local_candidates.iter().any(|c| c.kind == "ipv6"),
                                     local_vlan_joined,
                                     local_remote_sharing,
+                                    local_voice_joined,
                                     &mut active_test,
                                     &mut inbound_uploads,
                                     &mut outbound_down,
@@ -873,6 +884,7 @@ pub fn start_kernel(
                                                 local_candidates.iter().any(|c| c.kind == "ipv6"),
                                                 local_vlan_joined,
                                                 local_remote_sharing,
+                                                local_voice_joined,
                                                 &mut active_test,
                                                 &mut inbound_uploads,
                                                 &mut outbound_down,
@@ -910,6 +922,7 @@ pub fn start_kernel(
                                     local_candidates.iter().any(|c| c.kind == "ipv6"),
                                     local_vlan_joined,
                                     local_remote_sharing,
+                                    local_voice_joined,
                                     &mut active_test,
                                     &mut inbound_uploads,
                                     &mut outbound_down,
@@ -1132,6 +1145,7 @@ pub fn start_kernel(
                                     has_v6_byte,
                                     u8::from(local_vlan_joined),
                                     u8::from(local_remote_sharing),
+                                    u8::from(local_voice_joined),
                                 ],
                             }
                             .encode();
@@ -1683,12 +1697,13 @@ async fn handle_incoming_frame(
     sock_v6: Option<&Arc<UdpSocket>>,
     peers: &mut HashMap<String, PeerLink>,
     peer_ciphers: &HashMap<String, PeerCipher>,
-    peer_net_info: &mut HashMap<String, (NatKind, bool, bool, bool)>,
+    peer_net_info: &mut HashMap<String, (NatKind, bool, bool, bool, bool)>,
     self_peer_id: &str,
     local_nat: NatKind,
     local_has_v6: bool,
     local_vlan_joined: bool,
     local_remote_sharing: bool,
+    local_voice_joined: bool,
     active_test: &mut Option<ActiveSpeedtest>,
     inbound_uploads: &mut HashMap<String, InboundUploadTrack>,
     outbound_down: &mut Option<OutboundDownFlood>,
@@ -1727,6 +1742,7 @@ async fn handle_incoming_frame(
                 local_has_v6,
                 local_vlan_joined,
                 local_remote_sharing,
+                local_voice_joined,
                 active_test,
                 inbound_uploads,
                 outbound_down,
@@ -1756,6 +1772,7 @@ async fn handle_incoming_frame(
             if frame.payload.len() >= 2 {
                 let vlan = frame.payload.get(2).copied().unwrap_or(0) != 0;
                 let remote = frame.payload.get(3).copied().unwrap_or(0) != 0;
+                let voice = frame.payload.get(4).copied().unwrap_or(0) != 0;
                 peer_net_info.insert(
                     frame.src.clone(),
                     (
@@ -1763,6 +1780,7 @@ async fn handle_incoming_frame(
                         frame.payload[1] != 0,
                         vlan,
                         remote,
+                        voice,
                     ),
                 );
             }
@@ -1778,6 +1796,7 @@ async fn handle_incoming_frame(
                     u8::from(local_has_v6),
                     u8::from(local_vlan_joined),
                     u8::from(local_remote_sharing),
+                    u8::from(local_voice_joined),
                 ],
             }
             .encode();
@@ -1802,6 +1821,7 @@ async fn handle_incoming_frame(
             if frame.payload.len() >= 2 {
                 let vlan = frame.payload.get(2).copied().unwrap_or(0) != 0;
                 let remote = frame.payload.get(3).copied().unwrap_or(0) != 0;
+                let voice = frame.payload.get(4).copied().unwrap_or(0) != 0;
                 peer_net_info.insert(
                     frame.src.clone(),
                     (
@@ -1809,6 +1829,7 @@ async fn handle_incoming_frame(
                         frame.payload[1] != 0,
                         vlan,
                         remote,
+                        voice,
                     ),
                 );
             }
