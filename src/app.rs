@@ -19,6 +19,10 @@ use crate::{
     },
     logger,
     notify::{NotificationCenter, NotifyKind},
+    remote::{
+        proto::{decode_ctrl, StreamParams, VideoCodec, REMOTE_CTRL_MAGIC, REMOTE_VIDEO_MAGIC},
+        RemoteHostSession, RemoteViewerSession,
+    },
     signal::{
         self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle,
         StartAction,
@@ -71,6 +75,7 @@ struct PeerLinkStatus {
     endpoint: Option<String>,
     stats: TransferSnapshot,
     vlan_joined: bool,
+    remote_sharing: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -147,6 +152,9 @@ pub struct OneTableApp {
     vlan_connecting: bool,
     vlan_rx: Option<Receiver<Result<VlanSession, String>>>,
     show_admin_modal: bool,
+    remote_host: Option<RemoteHostSession>,
+    remote_viewer: Option<RemoteViewerSession>,
+    remote_params: StreamParams,
     active_room: Option<ActiveRoom>,
     connecting: bool,
     speedtesting_peer: Option<String>,
@@ -220,6 +228,9 @@ impl OneTableApp {
             vlan_connecting: false,
             vlan_rx: None,
             show_admin_modal: false,
+            remote_host: None,
+            remote_viewer: None,
+            remote_params: StreamParams::default(),
             active_room: None,
             connecting: false,
             speedtesting_peer: None,
@@ -257,8 +268,88 @@ impl OneTableApp {
         ctx.request_repaint();
     }
 
+    fn stop_remote_all(&mut self) {
+        if let Some(h) = self.remote_host.take() {
+            h.stop();
+        }
+        if let Some(v) = self.remote_viewer.take() {
+            v.stop();
+        }
+        if let Some(p2p) = &self.p2p {
+            p2p.cmd(KernelCmd::SetRemoteSharing(false));
+        }
+    }
+
+    fn toggle_remote_share(&mut self) {
+        if let Some(h) = self.remote_host.take() {
+            h.stop();
+            if let Some(p2p) = &self.p2p {
+                p2p.cmd(KernelCmd::SetRemoteSharing(false));
+            }
+            self.set_status("已停止桌面共享", false);
+            return;
+        }
+        let Some(p2p) = &self.p2p else {
+            self.set_status("请先进入房间", true);
+            return;
+        };
+        let host = RemoteHostSession::start(p2p.rt_cmd_tx.clone(), p2p.bulk_cmd_tx.clone());
+        self.remote_host = Some(host);
+        p2p.cmd(KernelCmd::SetRemoteSharing(true));
+        self.set_status("已开启桌面共享（等待成员点击进入）", false);
+    }
+
+    fn start_remote_watch(&mut self, peer_id: String, peer_name: String) {
+        let Some(p2p) = &self.p2p else {
+            return;
+        };
+        if let Some(old) = self.remote_viewer.take() {
+            old.stop();
+        }
+        let viewer = RemoteViewerSession::start(
+            peer_id,
+            peer_name.clone(),
+            self.remote_params.clone(),
+            p2p.rt_cmd_tx.clone(),
+        );
+        self.remote_viewer = Some(viewer);
+        self.set_status(format!("正在连接 {peer_name} 的远程桌面…"), false);
+    }
+
+    fn poll_remote(&mut self) {
+        let mut viewer_closed = false;
+        if let Some(viewer) = &mut self.remote_viewer {
+            if viewer.is_closed() {
+                viewer_closed = true;
+            } else {
+                let rtt = self
+                    .active_room
+                    .as_ref()
+                    .and_then(|r| r.peer_status.get(&viewer.host_peer_id))
+                    .and_then(|s| s.rtt_ms)
+                    .unwrap_or(20);
+                viewer.poll_tick(rtt);
+            }
+        }
+        if viewer_closed {
+            if let Some(v) = self.remote_viewer.take() {
+                v.stop();
+            }
+            self.set_status("已断开远程控制", false);
+        }
+        if let (Some(host), Some(room)) = (&self.remote_host, &self.active_room) {
+            let max_loss = room
+                .peer_status
+                .values()
+                .map(|s| s.loss_pct)
+                .fold(0.0f32, f32::max);
+            host.update_loss_pct(max_loss);
+        }
+    }
+
     fn request_real_exit(&mut self, ctx: &egui::Context) {
         self.allow_exit = true;
+        self.stop_remote_all();
         if let Some(mut v) = self.vlan.take() {
             v.stop();
         }
@@ -680,6 +771,7 @@ impl OneTableApp {
 
     fn leave_room(&mut self, ctx: &egui::Context) {
         self.speedtesting_peer = None;
+        self.stop_remote_all();
         self.stop_vlan_async();
         let is_direct = self.active_room.as_ref().map(|r| r.is_direct).unwrap_or(false);
         if let Some(p2p) = self.p2p.take() {
@@ -923,6 +1015,7 @@ impl OneTableApp {
                     }
                 }
                 SignalEvent::Kicked(reason) => {
+                    self.stop_remote_all();
                     self.stop_vlan_async();
                     if let Some(p2p) = self.p2p.take() {
                         p2p.cmd(KernelCmd::Stop);
@@ -963,6 +1056,7 @@ impl OneTableApp {
                     self.set_status(msg, true);
                 }
                 SignalEvent::Disconnected(reason) => {
+                    self.stop_remote_all();
                     self.stop_vlan_async();
                     if let Some(p2p) = self.p2p.take() {
                         p2p.cmd(KernelCmd::Stop);
@@ -1029,6 +1123,7 @@ impl OneTableApp {
                     peer_nat,
                     peer_has_ipv6,
                     peer_vlan_joined,
+                    peer_remote_sharing,
                 } => {
                     if let Some(room) = &mut self.active_room {
                         if let (Some(nat), Some(has_v6)) = (peer_nat, peer_has_ipv6) {
@@ -1048,6 +1143,11 @@ impl OneTableApp {
                             .get(&peer_id)
                             .map(|s| s.vlan_joined)
                             .unwrap_or(false);
+                        let prev_remote = room
+                            .peer_status
+                            .get(&peer_id)
+                            .map(|s| s.remote_sharing)
+                            .unwrap_or(false);
                         let was_alive = room
                             .peer_status
                             .get(&peer_id)
@@ -1065,6 +1165,7 @@ impl OneTableApp {
                                 endpoint,
                                 stats,
                                 vlan_joined: peer_vlan_joined.unwrap_or(prev_vlan),
+                                remote_sharing: peer_remote_sharing.unwrap_or(prev_remote),
                             },
                         );
                         if alive && !was_alive {
@@ -1132,7 +1233,31 @@ impl OneTableApp {
                     payload,
                     ..
                 } => {
-                    if payload.len() > 4 && &payload[0..4] == VLAN_MAGIC {
+                    if payload.len() > 4 && &payload[0..4] == REMOTE_VIDEO_MAGIC {
+                        if let Some(viewer) = &mut self.remote_viewer {
+                            if viewer.host_peer_id == from_peer_id {
+                                viewer.handle_video_shard(&payload);
+                            }
+                        }
+                    } else if payload.len() > 4 && &payload[0..4] == REMOTE_CTRL_MAGIC {
+                        if let Some(msg) = decode_ctrl(&payload) {
+                            if let Some(host) = &self.remote_host {
+                                host.handle_ctrl_from_peer(&from_peer_id, msg.clone());
+                            }
+                            let mut close_viewer = false;
+                            if let Some(viewer) = &mut self.remote_viewer {
+                                if viewer.host_peer_id == from_peer_id {
+                                    if !viewer.handle_ctrl_from_host(msg) {
+                                        close_viewer = true;
+                                    }
+                                }
+                            }
+                            if close_viewer {
+                                self.remote_viewer = None;
+                                self.set_status("对方已停止桌面共享", false);
+                            }
+                        }
+                    } else if payload.len() > 4 && &payload[0..4] == VLAN_MAGIC {
                         if let Some(v) = &self.vlan {
                             v.inject_inbound(&payload[4..]);
                         }
@@ -2053,6 +2178,7 @@ impl OneTableApp {
         let mut add_direct_clicked = false;
         let mut set_relay_cmd: Option<Option<String>> = None;
         let mut kick_peer_id: Option<String> = None;
+        let mut watch_peer: Option<(String, String)> = None;
         let mut delete_msg_id: Option<String> = None;
         let mut clear_chat_clicked = false;
         let mut save_room_pw: Option<Option<String>> = None;
@@ -2273,6 +2399,21 @@ impl OneTableApp {
                     {
                         self.toggle_vlan(ctx);
                     }
+                    let share_on = self.remote_host.is_some();
+                    if ui
+                        .add(
+                            egui::Button::new(if share_on {
+                                "停止共享"
+                            } else {
+                                "共享桌面"
+                            })
+                            .small(),
+                        )
+                        .on_hover_text("共享本机桌面供房间内成员点击进入远程控制（不会自动弹窗）")
+                        .clicked()
+                    {
+                        self.toggle_remote_share();
+                    }
                     if ui
                         .add(egui::Button::new("本地测速 ↗").small())
                         .on_hover_text("在浏览器打开 test.ustc.edu.cn 测量本机公网宽带")
@@ -2300,6 +2441,119 @@ impl OneTableApp {
                     .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| {
+                if let Some(viewer) = &mut self.remote_viewer {
+                    let mut changed = false;
+                    let mut stop_now = false;
+                    let mut toggle_fs = false;
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(244, 244, 245))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("远程：{}", viewer.host_name))
+                                        .size(11.5)
+                                        .strong(),
+                                );
+                                egui::ComboBox::from_id_salt("rc_res")
+                                    .width(66.0)
+                                    .selected_text(format!("{}p", self.remote_params.height))
+                                    .show_ui(ui, |ui| {
+                                        for (w, h, lbl) in [
+                                            (1280, 720, "720p"),
+                                            (1920, 1080, "1080p"),
+                                            (2560, 1440, "1440p"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.remote_params.height == h,
+                                                    lbl,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.remote_params.width = w;
+                                                self.remote_params.height = h;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("rc_fps")
+                                    .width(56.0)
+                                    .selected_text(format!("{}fps", self.remote_params.fps))
+                                    .show_ui(ui, |ui| {
+                                        for f in [30u32, 60, 120] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.remote_params.fps == f,
+                                                    format!("{f}fps"),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.remote_params.fps = f;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("rc_br")
+                                    .width(62.0)
+                                    .selected_text(format!(
+                                        "{}M",
+                                        self.remote_params.bitrate_kbps / 1000
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for mbps in [8u32, 15, 30, 50] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.remote_params.bitrate_kbps == mbps * 1000,
+                                                    format!("{mbps} Mbps"),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.remote_params.bitrate_kbps = mbps * 1000;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("rc_codec")
+                                    .width(60.0)
+                                    .selected_text(self.remote_params.codec.label())
+                                    .show_ui(ui, |ui| {
+                                        for c in [VideoCodec::H264, VideoCodec::H265] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.remote_params.codec == c,
+                                                    c.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.remote_params.codec = c;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                if ui.add(egui::Button::new("全屏").small()).clicked() {
+                                    toggle_fs = true;
+                                }
+                                if ui.add(egui::Button::new("断开").small()).clicked() {
+                                    stop_now = true;
+                                }
+                            });
+                        });
+                    if changed {
+                        viewer.update_params(self.remote_params.clone());
+                    }
+                    if toggle_fs {
+                        viewer.toggle_fullscreen();
+                    }
+                    if stop_now {
+                        viewer.stop();
+                        self.remote_viewer = None;
+                        self.set_status("已断开远程控制", false);
+                    }
+                    ui.add_space(6.0);
+                }
+
                 // Sleek tab strip
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), 26.0),
@@ -2646,6 +2900,44 @@ impl OneTableApp {
                                                         )),
                                                     );
                                                 }
+                                                let peer_sharing = if *is_me {
+                                                    self.remote_host.is_some()
+                                                } else {
+                                                    pstat
+                                                        .map(|s| s.remote_sharing)
+                                                        .unwrap_or(false)
+                                                };
+                                                if peer_sharing {
+                                                    if *is_me {
+                                                        ui.label(
+                                                            egui::RichText::new("[共享中]")
+                                                                .size(11.0)
+                                                                .color(egui::Color32::from_rgb(
+                                                                    22, 163, 74,
+                                                                )),
+                                                        );
+                                                    } else if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new("桌面")
+                                                                    .size(10.5)
+                                                                    .color(
+                                                                        egui::Color32::from_rgb(
+                                                                            22, 163, 74,
+                                                                        ),
+                                                                    ),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .on_hover_text("点击进入对方共享桌面")
+                                                        .clicked()
+                                                    {
+                                                        watch_peer = Some((
+                                                            pid.clone(),
+                                                            peer.identity.display_name.clone(),
+                                                        ));
+                                                    }
+                                                }
 
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
@@ -2742,7 +3034,17 @@ impl OneTableApp {
                                     .on_hover_text(row_tip);
 
                                 if !*is_me {
+                                    let peer_sharing_menu =
+                                        pstat.map(|s| s.remote_sharing).unwrap_or(false);
                                     row_resp.context_menu(|ui| {
+                                        if peer_sharing_menu && ui.button("进入远程控制").clicked()
+                                        {
+                                            watch_peer = Some((
+                                                pid.clone(),
+                                                peer.identity.display_name.clone(),
+                                            ));
+                                            ui.close_menu();
+                                        }
                                         if ui
                                             .add_enabled(!testing, egui::Button::new("测试连接质量"))
                                             .clicked()
@@ -2977,6 +3279,9 @@ impl OneTableApp {
             if let Some(handle) = &self.signal {
                 let _ = handle.cmd_tx.send(SignalCmd::SetManualRelay(target));
             }
+        }
+        if let Some((pid, pname)) = watch_peer {
+            self.start_remote_watch(pid, pname);
         }
         if leave_clicked {
             self.leave_room(ctx);
@@ -3228,6 +3533,7 @@ impl eframe::App for OneTableApp {
         }
         self.poll_signal_and_kernel(ctx);
         self.poll_vlan();
+        self.poll_remote();
         self.poll_updater(ctx);
         self.poll_lobby();
         match self.page {
@@ -3264,6 +3570,7 @@ impl eframe::App for OneTableApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_remote_all();
         if let Some(mut v) = self.vlan.take() {
             v.stop();
         }

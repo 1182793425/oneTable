@@ -7,6 +7,7 @@ mod instance;
 mod kernel;
 mod logger;
 mod notify;
+mod remote;
 mod signal;
 mod tray;
 mod updater;

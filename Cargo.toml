@@ -1,6 +1,6 @@
 [package]
 name = "oneTable"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 
 [[bin]]
@@ -17,6 +17,7 @@ url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 socket2 = { version = "0.5", features = ["all"] }
 wintun = "0.5"
+reed-solomon-simd = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
@@ -25,6 +26,22 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
