@@ -38,6 +38,7 @@ const BTN_LEFT_W: f32 = 82.0;
 const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [380.0, 290.0];
+const SETTINGS_SIZE: [f32; 2] = [380.0, 420.0];
 const ROOM_SIZE: [f32; 2] = [560.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
 const COL_VLAN_W: f32 = 48.0;
@@ -175,7 +176,7 @@ pub struct OneTableApp {
     status_is_error: bool,
 
     // Single-instance, system tray, and background Windows notification layer
-    _instance_guard: SingleInstanceGuard,
+    _instance_guard: Option<SingleInstanceGuard>,
     wake_requested: Arc<AtomicBool>,
     tray: TrayHandle,
     tray_rx: Receiver<TrayEvent>,
@@ -187,21 +188,26 @@ pub struct OneTableApp {
 }
 
 impl OneTableApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, instance_guard: SingleInstanceGuard) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        instance_guard: Option<SingleInstanceGuard>,
+    ) -> Self {
         install_chinese_font(&cc.egui_ctx);
         apply_compact_style(&cc.egui_ctx);
 
         let (tray, tray_rx) = tray::spawn_tray(cc.egui_ctx.clone());
         let notifier = NotificationCenter::windows_tray(tray.clone());
         let wake_requested = Arc::new(AtomicBool::new(false));
-        let wake_flag = Arc::clone(&wake_requested);
-        let wake_ctx = cc.egui_ctx.clone();
-        let wake_tray = tray.clone();
-        instance_guard.spawn_wake_listener(move || {
-            wake_flag.store(true, Ordering::SeqCst);
-            wake_tray.restore_main_window();
-            wake_ctx.request_repaint();
-        });
+        if let Some(ref guard) = instance_guard {
+            let wake_flag = Arc::clone(&wake_requested);
+            let wake_ctx = cc.egui_ctx.clone();
+            let wake_tray = tray.clone();
+            guard.spawn_wake_listener(move || {
+                wake_flag.store(true, Ordering::SeqCst);
+                wake_tray.restore_main_window();
+                wake_ctx.request_repaint();
+            });
+        }
 
         let config = LocalConfig::load();
         let last_saved_pos = config.window_pos;
@@ -1559,6 +1565,7 @@ impl OneTableApp {
                         {
                             self.server_url = self.config.server_url.clone();
                             self.page = Page::Settings;
+                            Self::resize_viewport(ctx, SETTINGS_SIZE);
                         }
                         if show_settings && has_update {
                             let btn = egui::Button::new(
@@ -3726,6 +3733,61 @@ impl OneTableApp {
                                             .clicked()
                                         {
                                             export_logs_clicked = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    });
+
+                ui.add_space(12.0);
+
+                // Card 4: Multi-instance toggle (for local testing)
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(247, 247, 248))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(card_pad as i8, 12))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("允许软件多开")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(24, 24, 27)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("便于本机同时启动多个窗口测试")
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(113, 113, 122)),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let on = self.config.allow_multi_instance;
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(if on { "已开启" } else { "已关闭" })
+                                                .color(if on {
+                                                    egui::Color32::from_rgb(22, 163, 74)
+                                                } else {
+                                                    egui::Color32::from_rgb(82, 82, 91)
+                                                }),
+                                        );
+                                        if ui.add_sized([82.0, ROW_H], btn).clicked() {
+                                            self.config.allow_multi_instance = !on;
+                                            self.config.save();
+                                            self.set_status(
+                                                if self.config.allow_multi_instance {
+                                                    "已允许软件多开（下次启动可直接多开）"
+                                                } else {
+                                                    "已关闭软件多开（仅保留单实例）"
+                                                },
+                                                false,
+                                            );
                                         }
                                     },
                                 );

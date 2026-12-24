@@ -16,15 +16,21 @@ mod vlan;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
-    // Enforce single instance BEFORE touching logs so a duplicate launch never wipes active logs.
-    let Some(instance_guard) = instance::SingleInstanceGuard::acquire() else {
-        return Ok(());
+    let cfg = config::LocalConfig::load();
+
+    // Enforce single instance unless the user explicitly enabled multi-instance in Settings.
+    let instance_guard = if cfg.allow_multi_instance {
+        None
+    } else {
+        match instance::SingleInstanceGuard::acquire() {
+            Some(g) => Some(g),
+            None => return Ok(()),
+        }
     };
 
     // Always clear previous session logs immediately on launch.
     logger::init_and_clear();
 
-    let cfg = config::LocalConfig::load();
     let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("oneTable")

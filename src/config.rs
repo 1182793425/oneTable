@@ -18,6 +18,8 @@ pub struct LocalConfig {
     #[serde(default)]
     pub chat_dnd: bool,
     #[serde(default)]
+    pub allow_multi_instance: bool,
+    #[serde(default)]
     pub window_pos: Option<[f32; 2]>,
 }
 
@@ -28,6 +30,7 @@ impl Default for LocalConfig {
             nickname: "玩家".to_string(),
             chat_font_size: default_chat_font_size(),
             chat_dnd: false,
+            allow_multi_instance: false,
             window_pos: None,
         }
     }
