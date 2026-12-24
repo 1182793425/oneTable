@@ -61,3 +61,18 @@ src/
 ├── updater.rs# GitHub Releases 自动检查与热更新
 └── app.rs    # egui 极简主界面
 ```
+
+---
+
+## 参考与致谢
+
+- [Sunshine](https://github.com/LizardByte/Sunshine) — 参考了 DXGI 桌面抓屏生命周期、显存零拷贝色彩管线及低延迟硬编码思路
+- [moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c) — 参考了视频分片乱序重组、FEC 抗丢包恢复及 IDR 关键帧节流机制
+- [WinTun](https://www.wintun.net/) — WireGuard 官方签名 Windows Layer 3 虚拟网卡驱动（运行时动态加载）
+- 核心 Rust 生态：[tokio](https://github.com/tokio-rs/tokio) · [egui / eframe](https://github.com/emilk/egui) · [windows-rs](https://github.com/microsoft/windows-rs) · [reed-solomon-simd](https://github.com/AndersTrier/reed-solomon-simd)
+
+---
+
+## 开源协议
+
+本项目采用 [MIT License](LICENSE) 开源。运行时按需加载的 `wintun.dll` 遵循其原项目（WireGuard / WinTun）的独立许可协议。
