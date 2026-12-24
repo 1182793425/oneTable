@@ -281,16 +281,23 @@ impl OneTableApp {
         let Some(p2p) = &self.p2p else {
             return;
         };
+        let vlan_fn = self.vlan.as_ref().map(|v| v.fast_inbound_dispatcher());
         let host_fn = self.remote_host.as_ref().map(|h| h.fast_ctrl_dispatcher());
         let viewer_fn = self
             .remote_viewer
             .as_ref()
             .map(|v| v.fast_video_dispatcher());
-        if host_fn.is_none() && viewer_fn.is_none() {
+        if vlan_fn.is_none() && host_fn.is_none() && viewer_fn.is_none() {
             p2p.set_fast_data_sink(None);
             return;
         }
         p2p.set_fast_data_sink(Some(Arc::new(move |peer_id: &str, payload: &[u8]| {
+            // Priority #1: Virtual LAN game packets (`OTVL`) -> WinTun directly (<0.05ms, tray-safe)
+            if let Some(ref vl) = vlan_fn {
+                if vl(peer_id, payload) {
+                    return true;
+                }
+            }
             if let Some(ref vf) = viewer_fn {
                 if vf(peer_id, payload) {
                     return true;
@@ -809,6 +816,7 @@ impl OneTableApp {
         self.vlan_connecting = false;
         self.vlan_rx = None;
         if let Some(mut v) = self.vlan.take() {
+            self.sync_kernel_fast_sink();
             std::thread::spawn(move || {
                 v.stop();
             });
@@ -880,6 +888,7 @@ impl OneTableApp {
                 let ip = sess.local_ip;
                 self.vlan = Some(sess);
                 self.sync_vlan_routes();
+                self.sync_kernel_fast_sink();
                 if let Some(p2p) = &self.p2p {
                     p2p.cmd(KernelCmd::SetVlanJoined(true));
                 }

@@ -104,6 +104,12 @@ impl VlanSession {
             let stop_r = Arc::clone(&stop_flag);
 
             thread::spawn(move || {
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
                 let mut limiter = BroadcastLimiter::default();
                 while !stop_r.load(Ordering::Relaxed) {
                     let packet = match sess_r.receive_blocking() {
@@ -175,6 +181,36 @@ impl VlanSession {
     pub fn update_routes(&self, next: HashMap<Ipv4Addr, String>) {
         if let Ok(mut g) = self.routes.write() {
             *g = next;
+        }
+    }
+
+    /// Returns a lock-free fast-path dispatcher invoked directly on the tokio UDP thread
+    /// so inbound `OTVL` game packets inject into WinTun in <0.05ms (bypasses egui completely,
+    /// works at full speed even when oneTable is minimized to the system tray!).
+    pub fn fast_inbound_dispatcher(&self) -> Arc<dyn Fn(&str, &[u8]) -> bool + Send + Sync> {
+        #[cfg(windows)]
+        {
+            let sess_opt = self.adapter_session.clone();
+            Arc::new(move |_from_peer: &str, payload: &[u8]| {
+                if payload.len() <= 4 || &payload[0..4] != VLAN_MAGIC {
+                    return false;
+                }
+                let ip_packet = &payload[4..];
+                if ip_packet.len() >= 20 && (ip_packet[0] >> 4) == 4 {
+                    if let Some(ref sess) = sess_opt {
+                        if let Ok(mut buf) = sess.allocate_send_packet(ip_packet.len() as u16) {
+                            buf.bytes_mut().copy_from_slice(ip_packet);
+                            clamp_tcp_mss_in_place(buf.bytes_mut(), TCP_MSS_LIMIT);
+                            sess.send_packet(buf);
+                        }
+                    }
+                }
+                true
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Arc::new(|_from_peer: &str, _payload: &[u8]| false)
         }
     }
 
@@ -298,6 +334,21 @@ fn configure_adapter_ip_and_mtu(name: &str, ip: Ipv4Addr, mtu: u32) -> Result<()
             "subinterface",
             name,
             &format!("mtu={mtu}"),
+            "store=active",
+        ])
+        .output();
+
+    // Route Minecraft LAN multicast discovery (224.0.2.60/32) onto the `oneTable` adapter
+    // (store=active ensures Windows removes this route automatically when the adapter closes).
+    let _ = hidden_cmd("netsh")
+        .args([
+            "interface",
+            "ipv4",
+            "add",
+            "route",
+            "224.0.2.60/32",
+            &format!("interface={name}"),
+            "metric=1",
             "store=active",
         ])
         .output();
