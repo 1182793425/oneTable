@@ -21,7 +21,7 @@ use crate::{
     notify::{NotificationCenter, NotifyKind},
     remote::{
         proto::{decode_ctrl, StreamParams, VideoCodec, REMOTE_CTRL_MAGIC, REMOTE_VIDEO_MAGIC},
-        RemoteHostSession, RemoteViewerSession,
+        HostUiEvent, RemoteHostSession, RemoteViewerSession, ViewerControlState,
     },
     signal::{
         self, BootstrapPeer, PeerIdentity, RoomSummary, SignalCmd, SignalEvent, SignalHandle,
@@ -155,6 +155,7 @@ pub struct OneTableApp {
     remote_host: Option<RemoteHostSession>,
     remote_viewer: Option<RemoteViewerSession>,
     remote_params: StreamParams,
+    remote_allow_control: bool,
     active_room: Option<ActiveRoom>,
     connecting: bool,
     speedtesting_peer: Option<String>,
@@ -231,6 +232,7 @@ impl OneTableApp {
             remote_host: None,
             remote_viewer: None,
             remote_params: StreamParams::default(),
+            remote_allow_control: false,
             active_room: None,
             connecting: false,
             speedtesting_peer: None,
@@ -293,10 +295,29 @@ impl OneTableApp {
             self.set_status("请先进入房间", true);
             return;
         };
-        let host = RemoteHostSession::start(p2p.rt_cmd_tx.clone(), p2p.bulk_cmd_tx.clone());
+        let host = RemoteHostSession::start(
+            p2p.rt_cmd_tx.clone(),
+            p2p.bulk_cmd_tx.clone(),
+            self.remote_allow_control,
+        );
         self.remote_host = Some(host);
         p2p.cmd(KernelCmd::SetRemoteSharing(true));
-        self.set_status("已开启桌面共享（等待成员点击进入）", false);
+        self.set_status("已开启桌面共享（等待成员点击查看）", false);
+    }
+
+    fn toggle_remote_allow_control(&mut self) {
+        self.remote_allow_control = !self.remote_allow_control;
+        if let Some(host) = &mut self.remote_host {
+            host.set_allow_control(self.remote_allow_control);
+        }
+        self.set_status(
+            if self.remote_allow_control {
+                "已开启允许控制：首个发起请求者将自动获得控制权"
+            } else {
+                "已关闭自动允许控制：需手动同意控制请求"
+            },
+            false,
+        );
     }
 
     fn start_remote_watch(&mut self, peer_id: String, peer_name: String) {
@@ -313,7 +334,24 @@ impl OneTableApp {
             p2p.rt_cmd_tx.clone(),
         );
         self.remote_viewer = Some(viewer);
-        self.set_status(format!("正在连接 {peer_name} 的远程桌面…"), false);
+        self.set_status(format!("正在查看 {peer_name} 的远程桌面…"), false);
+    }
+
+    fn on_peer_departed_cleanup_remote(&mut self, peer_id: &str) {
+        if let Some(host) = &self.remote_host {
+            host.remove_peer(peer_id);
+        }
+        let close_viewer = self
+            .remote_viewer
+            .as_ref()
+            .map(|v| v.host_peer_id == peer_id)
+            .unwrap_or(false);
+        if close_viewer {
+            if let Some(v) = self.remote_viewer.take() {
+                v.stop();
+            }
+            self.set_status("对方已离开房间，远程桌面已关闭", false);
+        }
     }
 
     fn poll_remote(&mut self) {
@@ -335,15 +373,41 @@ impl OneTableApp {
             if let Some(v) = self.remote_viewer.take() {
                 v.stop();
             }
-            self.set_status("已断开远程控制", false);
+            self.set_status("已关闭远程桌面", false);
         }
-        if let (Some(host), Some(room)) = (&self.remote_host, &self.active_room) {
-            let max_loss = room
-                .peer_status
-                .values()
-                .map(|s| s.loss_pct)
-                .fold(0.0f32, f32::max);
-            host.update_loss_pct(max_loss);
+
+        let mut host_events = Vec::new();
+        if let Some(host) = &mut self.remote_host {
+            host_events = host.poll_ui_events();
+            if let Some(room) = &self.active_room {
+                let max_loss = room
+                    .peer_status
+                    .values()
+                    .map(|s| s.loss_pct)
+                    .fold(0.0f32, f32::max);
+                host.update_loss_pct(max_loss);
+            }
+        }
+        for ev in host_events {
+            match ev {
+                HostUiEvent::ControlRequested { name, .. } => {
+                    self.set_status(format!("{name} 请求控制你的桌面"), false);
+                    self.notifier.notify_if_background(
+                        self.is_foreground(),
+                        NotifyKind::System {
+                            title: "远程控制请求".to_string(),
+                            body: format!("{name} 请求控制你的桌面，请打开 oneTable 同意或拒绝"),
+                        },
+                    );
+                }
+                HostUiEvent::ControllerChanged(Some((_, name))) => {
+                    self.set_status(format!("{name} 已获得桌面控制权"), false);
+                }
+                HostUiEvent::ControllerChanged(None) => {
+                    self.set_status("桌面控制权已释放", false);
+                }
+                HostUiEvent::ViewerCountChanged(_) => {}
+            }
         }
     }
 
@@ -842,6 +906,7 @@ impl OneTableApp {
             logger::info("direct", &m);
             self.set_status(m, false);
         }
+        self.on_peer_departed_cleanup_remote(peer_id);
     }
 
     fn run_speedtest_for(&mut self, peer_id: String) {
@@ -978,6 +1043,7 @@ impl OneTableApp {
                         self.notifier
                             .notify_if_background(self.is_foreground(), NotifyKind::PeerLeft { name });
                     }
+                    self.on_peer_departed_cleanup_remote(&peer_id);
                     self.sync_vlan_routes();
                 }
                 SignalEvent::PeerCandidatesUpdated {
@@ -1245,16 +1311,21 @@ impl OneTableApp {
                                 host.handle_ctrl_from_peer(&from_peer_id, msg.clone());
                             }
                             let mut close_viewer = false;
+                            let mut viewer_status: Option<String> = None;
                             if let Some(viewer) = &mut self.remote_viewer {
                                 if viewer.host_peer_id == from_peer_id {
-                                    if !viewer.handle_ctrl_from_host(msg) {
+                                    let (keep, status) = viewer.handle_ctrl_from_host(msg);
+                                    viewer_status = status;
+                                    if !keep {
                                         close_viewer = true;
                                     }
                                 }
                             }
                             if close_viewer {
                                 self.remote_viewer = None;
-                                self.set_status("对方已停止桌面共享", false);
+                            }
+                            if let Some(st) = viewer_status {
+                                self.set_status(st, false);
                             }
                         }
                     } else if payload.len() > 4 && &payload[0..4] == VLAN_MAGIC {
@@ -2409,10 +2480,36 @@ impl OneTableApp {
                             })
                             .small(),
                         )
-                        .on_hover_text("共享本机桌面供房间内成员点击进入远程控制（不会自动弹窗）")
+                        .on_hover_text("共享本机桌面供房间成员查看（默认只读，不会自动弹窗）")
                         .clicked()
                     {
                         self.toggle_remote_share();
+                    }
+                    let allow_on = self.remote_allow_control;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(if allow_on {
+                                    "允许控制：开"
+                                } else {
+                                    "允许控制：关"
+                                })
+                                .color(if allow_on {
+                                    egui::Color32::from_rgb(22, 163, 74)
+                                } else {
+                                    egui::Color32::from_rgb(82, 82, 91)
+                                }),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text(if allow_on {
+                            "已开启：第一个请求控制的成员将自动获得独占控制权限"
+                        } else {
+                            "默认关闭：成员请求控制时需你手动点同意，且仅允许一人控制"
+                        })
+                        .clicked()
+                    {
+                        self.toggle_remote_allow_control();
                     }
                     if ui
                         .add(egui::Button::new("本地测速 ↗").small())
@@ -2441,10 +2538,76 @@ impl OneTableApp {
                     .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| {
+                // Host remote-control status & approval banner (when sharing)
+                if let Some(host) = &mut self.remote_host {
+                    let pending = host.pending_request.clone();
+                    let controller = host.controller.clone();
+                    let vcount = host.viewer_count;
+                    if pending.is_some() || controller.is_some() || vcount > 0 {
+                        let mut approve_id: Option<String> = None;
+                        let mut deny_id: Option<String> = None;
+                        let mut revoke = false;
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(244, 244, 245))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("共享中 · {vcount} 人查看"))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(22, 163, 74)),
+                                    );
+                                    if let Some((_, ref cname)) = controller {
+                                        ui.label(
+                                            egui::RichText::new(format!("控制者：{cname}"))
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(217, 119, 6)),
+                                        );
+                                        if ui.add(egui::Button::new("收回控制").small()).clicked() {
+                                            revoke = true;
+                                        }
+                                    }
+                                    if let Some((ref pid, ref pname)) = pending {
+                                        ui.label(
+                                            egui::RichText::new(format!("{pname} 请求控制"))
+                                                .size(11.5)
+                                                .strong(),
+                                        );
+                                        if ui.add(egui::Button::new("同意").small()).clicked() {
+                                            approve_id = Some(pid.clone());
+                                        }
+                                        if ui.add(egui::Button::new("拒绝").small()).clicked() {
+                                            deny_id = Some(pid.clone());
+                                        }
+                                    }
+                                });
+                            });
+                        if let Some(pid) = approve_id {
+                            host.approve_control(pid);
+                        }
+                        if let Some(pid) = deny_id {
+                            host.deny_control(pid);
+                        }
+                        if revoke {
+                            host.revoke_control();
+                        }
+                        ui.add_space(6.0);
+                    }
+                }
+
                 if let Some(viewer) = &mut self.remote_viewer {
                     let mut changed = false;
                     let mut stop_now = false;
                     let mut toggle_fs = false;
+                    let mut req_ctrl = false;
+                    let mut rel_ctrl = false;
+                    let mut pen_changed = false;
+                    let mut pen_en = viewer.pen_enabled;
+                    let mut pen_color = viewer.pen_color;
+                    let mut pen_ttl = viewer.pen_ttl_ms;
+                    let cstate = viewer.control_state;
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(244, 244, 245))
                         .corner_radius(egui::CornerRadius::same(4))
@@ -2452,12 +2615,100 @@ impl OneTableApp {
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("远程：{}", viewer.host_name))
+                                    egui::RichText::new(format!("查看：{}", viewer.host_name))
                                         .size(11.5)
                                         .strong(),
                                 );
+                                match cstate {
+                                    ViewerControlState::ViewOnly => {
+                                        if ui.add(egui::Button::new("请求控制").small()).clicked() {
+                                            req_ctrl = true;
+                                        }
+                                    }
+                                    ViewerControlState::Requesting => {
+                                        let _ = ui.add_enabled(
+                                            false,
+                                            egui::Button::new("等待同意…").small(),
+                                        );
+                                    }
+                                    ViewerControlState::Controlling => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("取消控制").color(
+                                                        egui::Color32::from_rgb(217, 119, 6),
+                                                    ),
+                                                )
+                                                .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            rel_ctrl = true;
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(if pen_en {
+                                                "画笔：开"
+                                            } else {
+                                                "画笔"
+                                            })
+                                            .color(if pen_en {
+                                                egui::Color32::from_rgb(220, 38, 38)
+                                            } else {
+                                                egui::Color32::from_rgb(63, 63, 70)
+                                            }),
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_text("开启后可在远程画面上画线，被控方与所有查看者同步可见并自动渐变消失")
+                                    .clicked()
+                                {
+                                    pen_en = !pen_en;
+                                    pen_changed = true;
+                                }
+                                egui::ComboBox::from_id_salt("rc_pen_ttl")
+                                    .width(48.0)
+                                    .selected_text(format!("{}s", pen_ttl / 1000))
+                                    .show_ui(ui, |ui| {
+                                        for sec in [2u32, 3, 5, 8] {
+                                            if ui
+                                                .selectable_label(
+                                                    pen_ttl == sec * 1000,
+                                                    format!("{sec} 秒"),
+                                                )
+                                                .clicked()
+                                            {
+                                                pen_ttl = sec * 1000;
+                                                pen_changed = true;
+                                            }
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("rc_pen_color")
+                                    .width(44.0)
+                                    .selected_text(match pen_color {
+                                        [239, 68, 68] => "红",
+                                        [234, 179, 8] => "黄",
+                                        [34, 197, 94] => "绿",
+                                        _ => "蓝",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for (rgb, lbl) in [
+                                            ([239u8, 68, 68], "红"),
+                                            ([234, 179, 8], "黄"),
+                                            ([34, 197, 94], "绿"),
+                                            ([59, 130, 246], "蓝"),
+                                        ] {
+                                            if ui.selectable_label(pen_color == rgb, lbl).clicked() {
+                                                pen_color = rgb;
+                                                pen_changed = true;
+                                            }
+                                        }
+                                    });
                                 egui::ComboBox::from_id_salt("rc_res")
-                                    .width(66.0)
+                                    .width(62.0)
                                     .selected_text(format!("{}p", self.remote_params.height))
                                     .show_ui(ui, |ui| {
                                         for (w, h, lbl) in [
@@ -2479,7 +2730,7 @@ impl OneTableApp {
                                         }
                                     });
                                 egui::ComboBox::from_id_salt("rc_fps")
-                                    .width(56.0)
+                                    .width(52.0)
                                     .selected_text(format!("{}fps", self.remote_params.fps))
                                     .show_ui(ui, |ui| {
                                         for f in [30u32, 60, 120] {
@@ -2496,7 +2747,7 @@ impl OneTableApp {
                                         }
                                     });
                                 egui::ComboBox::from_id_salt("rc_br")
-                                    .width(62.0)
+                                    .width(56.0)
                                     .selected_text(format!(
                                         "{}M",
                                         self.remote_params.bitrate_kbps / 1000
@@ -2516,7 +2767,7 @@ impl OneTableApp {
                                         }
                                     });
                                 egui::ComboBox::from_id_salt("rc_codec")
-                                    .width(60.0)
+                                    .width(56.0)
                                     .selected_text(self.remote_params.codec.label())
                                     .show_ui(ui, |ui| {
                                         for c in [VideoCodec::H264, VideoCodec::H265] {
@@ -2540,6 +2791,15 @@ impl OneTableApp {
                                 }
                             });
                         });
+                    if req_ctrl {
+                        viewer.request_control(my_name.clone());
+                    }
+                    if rel_ctrl {
+                        viewer.release_control();
+                    }
+                    if pen_changed {
+                        viewer.set_pen(pen_en, pen_color, pen_ttl);
+                    }
                     if changed {
                         viewer.update_params(self.remote_params.clone());
                     }
@@ -2549,7 +2809,7 @@ impl OneTableApp {
                     if stop_now {
                         viewer.stop();
                         self.remote_viewer = None;
-                        self.set_status("已断开远程控制", false);
+                        self.set_status("已关闭远程桌面", false);
                     }
                     ui.add_space(6.0);
                 }
@@ -2929,7 +3189,7 @@ impl OneTableApp {
                                                             )
                                                             .small(),
                                                         )
-                                                        .on_hover_text("点击进入对方共享桌面")
+                                                        .on_hover_text("点击查看对方远程桌面")
                                                         .clicked()
                                                     {
                                                         watch_peer = Some((
@@ -3037,7 +3297,7 @@ impl OneTableApp {
                                     let peer_sharing_menu =
                                         pstat.map(|s| s.remote_sharing).unwrap_or(false);
                                     row_resp.context_menu(|ui| {
-                                        if peer_sharing_menu && ui.button("进入远程控制").clicked()
+                                        if peer_sharing_menu && ui.button("查看远程桌面").clicked()
                                         {
                                             watch_peer = Some((
                                                 pid.clone(),

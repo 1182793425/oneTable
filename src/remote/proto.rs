@@ -65,7 +65,29 @@ pub enum RemoteControlMsg {
     HostStopped,
     /// Viewer requests an immediate IDR keyframe (on start or unrecoverable packet loss).
     RequestIdr { reason: String },
-    /// Mouse/keyboard input injected on the host.
+    /// Viewer heartbeat (every 2s) so host can detect crashed/disconnected viewers & release control lock.
+    ViewerHeartbeat,
+    /// Viewer requests exclusive control permission (only one controller allowed).
+    RequestControl { requester_name: String },
+    /// Controller voluntarily releases control permission.
+    ReleaseControl,
+    /// Host grants exclusive control permission to this viewer.
+    ControlGranted,
+    /// Host denies a control request (rejected by host or already held by someone else).
+    ControlDenied { reason: String },
+    /// Host revokes active control permission.
+    ControlRevoked { reason: String },
+    /// Collaborative fading pen stroke in normalized [0.0..1.0] coordinates.
+    DrawStroke {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        color: [u8; 3],
+        width: f32,
+        ttl_ms: u32,
+    },
+    /// Mouse/keyboard input injected on the host (ignored unless sender holds exclusive control).
     Input(RemoteInputEvent),
     /// Hardware cursor position/visibility update (high-priority, decoupled from video frames).
     CursorPos {

@@ -1,21 +1,28 @@
-//! Remote control session orchestrator (`RemoteHostSession` + `RemoteViewerSession`).
+//! Remote desktop sharing, collaborative fading annotation, and exclusive single-controller
+//! session orchestrator (`RemoteHostSession` + `RemoteViewerSession`).
 //!
-//! Decoupled business shell riding purely on `oneTable`'s transport kernel:
-//! - High-priority (`TrafficClass::Realtime`): `OTRC` control, mouse/keyboard input, cursor, IDR requests
-//! - Streaming (`TrafficClass::Stream`): `OTRV` video + Reed-Solomon FEC shards (<= 1160 B payload)
+//! - Multiple viewers can watch simultaneously and draw fading annotations visible to the host
+//!   and every viewer.
+//! - At most ONE viewer may hold exclusive control permission at any time:
+//!   - If host enabled `允许控制`, the first requester automatically gets control.
+//!   - If `允许控制` is OFF (default), the host receives an approval prompt (`同意` / `拒绝`).
+//! - 6-second viewer heartbeat timeout + explicit `PeerLeft` / `PeerTimedOut` hooks automatically
+//!   clean up stale viewers and release the control lock on crash or network drop.
 
 pub mod capture;
 pub mod decoder;
 pub mod encoder;
 pub mod fec;
 pub mod input;
+pub mod overlay;
 pub mod proto;
 pub mod viewer;
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{self, Sender},
+        mpsc::{self, Receiver, Sender},
         Arc,
     },
     thread,
@@ -31,42 +38,124 @@ use crate::{
 
 use self::{
     fec::{adaptive_fec_params, packetize_frame_with_fec, RecvAction, VideoFecReceiver},
+    overlay::{spawn_host_overlay, OverlayHandle, StrokeSeg},
     proto::{encode_ctrl, RemoteControlMsg, RemoteInputEvent, StreamParams},
     viewer::{spawn_viewer_window, ViewerCmd, ViewerHandle},
 };
+
+const VIEWER_TIMEOUT: Duration = Duration::from_secs(6);
+const VIEWER_HB_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub enum HostUiEvent {
+    ControlRequested { peer_id: String, name: String },
+    ControllerChanged(Option<(String, String)>),
+    ViewerCountChanged(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerControlState {
+    ViewOnly,
+    Requesting,
+    Controlling,
+}
 
 enum HostCtrl {
     AttachViewer { peer_id: String, params: StreamParams },
     UpdateParams { peer_id: String, params: StreamParams },
     DetachViewer { peer_id: String },
+    ViewerHeartbeat { peer_id: String },
+    RequestControl { peer_id: String, name: String },
+    ReleaseControl { peer_id: String },
+    SetAllowControl(bool),
+    ApproveControl { peer_id: String },
+    DenyControl { peer_id: String },
+    RevokeControl,
+    Input { peer_id: String, ev: RemoteInputEvent },
+    DrawStroke { from_peer_id: String, seg: StrokeSeg },
     ForceIdr,
     UpdateLossPct(f32),
     Stop,
 }
 
-/// Runs on the shared (host) PC: DXGI capture -> GPU NV12 -> MFT HW encode -> RS FEC -> Kernel.
+/// Runs on the shared (host) PC: DXGI capture -> GPU NV12 -> MFT HW encode -> RS FEC fan-out,
+/// exclusive single-controller lock, and host-side fading annotation overlay.
 pub struct RemoteHostSession {
     ctrl_tx: Sender<HostCtrl>,
+    pub ui_rx: Receiver<HostUiEvent>,
     stop_flag: Arc<AtomicBool>,
+    pub allow_control: bool,
+    pub controller: Option<(String, String)>,
+    pub pending_request: Option<(String, String)>,
+    pub viewer_count: usize,
 }
 
 impl RemoteHostSession {
     pub fn start(
         rt_cmd_tx: UnboundedSender<KernelCmd>,
         bulk_cmd_tx: UnboundedSender<KernelCmd>,
+        initial_allow_control: bool,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
 
         thread::spawn(move || {
             #[cfg(windows)]
-            run_host_loop(ctrl_rx, stop_bg, rt_cmd_tx, bulk_cmd_tx);
+            run_host_loop(
+                ctrl_rx,
+                ui_tx,
+                stop_bg,
+                rt_cmd_tx,
+                bulk_cmd_tx,
+                initial_allow_control,
+            );
             #[cfg(not(windows))]
-            let _ = (ctrl_rx, stop_bg, rt_cmd_tx, bulk_cmd_tx);
+            let _ = (
+                ctrl_rx,
+                ui_tx,
+                stop_bg,
+                rt_cmd_tx,
+                bulk_cmd_tx,
+                initial_allow_control,
+            );
         });
 
-        Self { ctrl_tx, stop_flag }
+        Self {
+            ctrl_tx,
+            ui_rx,
+            stop_flag,
+            allow_control: initial_allow_control,
+            controller: None,
+            pending_request: None,
+            viewer_count: 0,
+        }
+    }
+
+    pub fn set_allow_control(&mut self, allow: bool) {
+        self.allow_control = allow;
+        let _ = self.ctrl_tx.send(HostCtrl::SetAllowControl(allow));
+    }
+
+    pub fn approve_control(&mut self, peer_id: String) {
+        self.pending_request = None;
+        let _ = self.ctrl_tx.send(HostCtrl::ApproveControl { peer_id });
+    }
+
+    pub fn deny_control(&mut self, peer_id: String) {
+        self.pending_request = None;
+        let _ = self.ctrl_tx.send(HostCtrl::DenyControl { peer_id });
+    }
+
+    pub fn revoke_control(&mut self) {
+        let _ = self.ctrl_tx.send(HostCtrl::RevokeControl);
+    }
+
+    pub fn remove_peer(&self, peer_id: &str) {
+        let _ = self.ctrl_tx.send(HostCtrl::DetachViewer {
+            peer_id: peer_id.to_string(),
+        });
     }
 
     pub fn handle_ctrl_from_peer(&self, peer_id: &str, msg: RemoteControlMsg) {
@@ -88,14 +177,77 @@ impl RemoteHostSession {
                     peer_id: peer_id.to_string(),
                 });
             }
+            RemoteControlMsg::ViewerHeartbeat => {
+                let _ = self.ctrl_tx.send(HostCtrl::ViewerHeartbeat {
+                    peer_id: peer_id.to_string(),
+                });
+            }
+            RemoteControlMsg::RequestControl { requester_name } => {
+                let _ = self.ctrl_tx.send(HostCtrl::RequestControl {
+                    peer_id: peer_id.to_string(),
+                    name: requester_name,
+                });
+            }
+            RemoteControlMsg::ReleaseControl => {
+                let _ = self.ctrl_tx.send(HostCtrl::ReleaseControl {
+                    peer_id: peer_id.to_string(),
+                });
+            }
             RemoteControlMsg::RequestIdr { .. } => {
                 let _ = self.ctrl_tx.send(HostCtrl::ForceIdr);
             }
             RemoteControlMsg::Input(ev) => {
-                input::inject_input(&ev);
+                let _ = self.ctrl_tx.send(HostCtrl::Input {
+                    peer_id: peer_id.to_string(),
+                    ev,
+                });
+            }
+            RemoteControlMsg::DrawStroke {
+                x0,
+                y0,
+                x1,
+                y1,
+                color,
+                width,
+                ttl_ms,
+            } => {
+                let _ = self.ctrl_tx.send(HostCtrl::DrawStroke {
+                    from_peer_id: peer_id.to_string(),
+                    seg: StrokeSeg {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        color,
+                        width,
+                        ttl_ms,
+                    },
+                });
             }
             _ => {}
         }
+    }
+
+    pub fn poll_ui_events(&mut self) -> Vec<HostUiEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.ui_rx.try_recv() {
+            match &ev {
+                HostUiEvent::ControlRequested { peer_id, name } => {
+                    self.pending_request = Some((peer_id.clone(), name.clone()));
+                }
+                HostUiEvent::ControllerChanged(c) => {
+                    self.controller = c.clone();
+                    if c.is_some() {
+                        self.pending_request = None;
+                    }
+                }
+                HostUiEvent::ViewerCountChanged(n) => {
+                    self.viewer_count = *n;
+                }
+            }
+            out.push(ev);
+        }
+        out
     }
 
     pub fn update_loss_pct(&self, loss_pct: f32) {
@@ -115,17 +267,34 @@ impl Drop for RemoteHostSession {
 }
 
 #[cfg(windows)]
+fn send_ctrl_to(tx: &UnboundedSender<KernelCmd>, peer_id: &str, msg: &RemoteControlMsg) {
+    if let Some(payload) = encode_ctrl(msg) {
+        let _ = tx.send(KernelCmd::SendData {
+            dst_peer_id: peer_id.to_string(),
+            class: TrafficClass::Realtime,
+            payload,
+        });
+    }
+}
+
+#[cfg(windows)]
 fn run_host_loop(
     ctrl_rx: mpsc::Receiver<HostCtrl>,
+    ui_tx: Sender<HostUiEvent>,
     stop_flag: Arc<AtomicBool>,
     rt_cmd_tx: UnboundedSender<KernelCmd>,
     bulk_cmd_tx: UnboundedSender<KernelCmd>,
+    initial_allow_control: bool,
 ) {
     use crate::remote::{capture::DxgiCapturer, encoder::MftHardwareEncoder};
 
+    let host_overlay: OverlayHandle = spawn_host_overlay();
     let mut capturer: Option<DxgiCapturer> = None;
     let mut encoder: Option<MftHardwareEncoder> = None;
-    let mut viewer_peer: Option<String> = None;
+    let mut viewers: HashMap<String, Instant> = HashMap::new();
+    let mut allow_control = initial_allow_control;
+    let mut controller: Option<(String, String)> = None;
+    let mut pending_req: Option<(String, String)> = None;
     let mut desired_params = StreamParams::default();
     let mut need_idr = false;
     let mut loss_pct: f32 = 0.0;
@@ -133,29 +302,174 @@ fn run_host_loop(
     let mut last_encode_at = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
+        let now = Instant::now();
+
         // Drain control messages first.
         while let Ok(cmd) = ctrl_rx.try_recv() {
             match cmd {
                 HostCtrl::AttachViewer { peer_id, params } => {
-                    logger::info("remote", format!("远程控制接入：{peer_id}"));
-                    viewer_peer = Some(peer_id.clone());
-                    desired_params = params;
-                    encoder = None;
+                    logger::info("remote", format!("成员查看桌面：{peer_id}"));
+                    let was_empty = viewers.is_empty();
+                    viewers.insert(peer_id.clone(), now);
+                    let _ = ui_tx.send(HostUiEvent::ViewerCountChanged(viewers.len()));
+                    if was_empty {
+                        desired_params = params;
+                        encoder = None;
+                        frame_id = 1;
+                    } else if let Some(ref enc) = encoder {
+                        send_ctrl_to(
+                            &rt_cmd_tx,
+                            &peer_id,
+                            &RemoteControlMsg::StreamStarted {
+                                params: enc.params().clone(),
+                            },
+                        );
+                    }
                     need_idr = true;
-                    frame_id = 1;
                 }
                 HostCtrl::UpdateParams { peer_id, params } => {
-                    if viewer_peer.as_deref() == Some(peer_id.as_str()) {
+                    if viewers.contains_key(&peer_id) {
                         desired_params = params;
                         encoder = None;
                         need_idr = true;
                     }
                 }
                 HostCtrl::DetachViewer { peer_id } => {
-                    if viewer_peer.as_deref() == Some(peer_id.as_str()) {
-                        logger::info("remote", format!("远程控制断开：{peer_id}"));
-                        viewer_peer = None;
+                    if viewers.remove(&peer_id).is_some() {
+                        logger::info("remote", format!("成员退出查看：{peer_id}"));
+                        let _ = ui_tx.send(HostUiEvent::ViewerCountChanged(viewers.len()));
+                    }
+                    if controller.as_ref().map(|(id, _)| id.as_str()) == Some(peer_id.as_str()) {
+                        controller = None;
+                        let _ = ui_tx.send(HostUiEvent::ControllerChanged(None));
+                    }
+                    if pending_req.as_ref().map(|(id, _)| id.as_str()) == Some(peer_id.as_str()) {
+                        pending_req = None;
+                    }
+                    if viewers.is_empty() {
                         encoder = None;
+                    }
+                }
+                HostCtrl::ViewerHeartbeat { peer_id } => {
+                    if let Some(ts) = viewers.get_mut(&peer_id) {
+                        *ts = now;
+                    }
+                }
+                HostCtrl::SetAllowControl(allow) => {
+                    allow_control = allow;
+                    // If host enabled allow_control while a request is waiting and no one controls, auto-grant it.
+                    if allow && controller.is_none() {
+                        if let Some((pid, pname)) = pending_req.take() {
+                            if viewers.contains_key(&pid) {
+                                controller = Some((pid.clone(), pname.clone()));
+                                send_ctrl_to(&rt_cmd_tx, &pid, &RemoteControlMsg::ControlGranted);
+                                let _ = ui_tx.send(HostUiEvent::ControllerChanged(Some((pid, pname))));
+                            }
+                        }
+                    }
+                }
+                HostCtrl::RequestControl { peer_id, name } => {
+                    if !viewers.contains_key(&peer_id) {
+                        continue;
+                    }
+                    if let Some((ref cur_id, ref cur_name)) = controller {
+                        if cur_id == &peer_id {
+                            send_ctrl_to(&rt_cmd_tx, &peer_id, &RemoteControlMsg::ControlGranted);
+                        } else {
+                            send_ctrl_to(
+                                &rt_cmd_tx,
+                                &peer_id,
+                                &RemoteControlMsg::ControlDenied {
+                                    reason: format!("{cur_name} 正在控制桌面"),
+                                },
+                            );
+                        }
+                    } else if allow_control {
+                        // First requester wins immediately when `允许控制` is enabled.
+                        controller = Some((peer_id.clone(), name.clone()));
+                        pending_req = None;
+                        send_ctrl_to(&rt_cmd_tx, &peer_id, &RemoteControlMsg::ControlGranted);
+                        let _ = ui_tx.send(HostUiEvent::ControllerChanged(Some((peer_id, name))));
+                    } else {
+                        pending_req = Some((peer_id.clone(), name.clone()));
+                        let _ = ui_tx.send(HostUiEvent::ControlRequested { peer_id, name });
+                    }
+                }
+                HostCtrl::ApproveControl { peer_id } => {
+                    if let Some((ref cur_id, _)) = controller {
+                        if cur_id != &peer_id {
+                            send_ctrl_to(
+                                &rt_cmd_tx,
+                                cur_id,
+                                &RemoteControlMsg::ControlRevoked {
+                                    reason: "被控方已将控制权交给其他成员".to_string(),
+                                },
+                            );
+                        }
+                    }
+                    let name = pending_req
+                        .take()
+                        .filter(|(id, _)| id == &peer_id)
+                        .map(|(_, n)| n)
+                        .unwrap_or_else(|| "成员".to_string());
+                    if viewers.contains_key(&peer_id) {
+                        controller = Some((peer_id.clone(), name.clone()));
+                        send_ctrl_to(&rt_cmd_tx, &peer_id, &RemoteControlMsg::ControlGranted);
+                        let _ = ui_tx.send(HostUiEvent::ControllerChanged(Some((peer_id, name))));
+                    }
+                }
+                HostCtrl::DenyControl { peer_id } => {
+                    if pending_req.as_ref().map(|(id, _)| id.as_str()) == Some(peer_id.as_str()) {
+                        pending_req = None;
+                    }
+                    send_ctrl_to(
+                        &rt_cmd_tx,
+                        &peer_id,
+                        &RemoteControlMsg::ControlDenied {
+                            reason: "被控方拒绝了控制请求".to_string(),
+                        },
+                    );
+                }
+                HostCtrl::ReleaseControl { peer_id } => {
+                    if controller.as_ref().map(|(id, _)| id.as_str()) == Some(peer_id.as_str()) {
+                        controller = None;
+                        let _ = ui_tx.send(HostUiEvent::ControllerChanged(None));
+                    }
+                }
+                HostCtrl::RevokeControl => {
+                    if let Some((cid, _)) = controller.take() {
+                        send_ctrl_to(
+                            &rt_cmd_tx,
+                            &cid,
+                            &RemoteControlMsg::ControlRevoked {
+                                reason: "被控方已收回控制权限".to_string(),
+                            },
+                        );
+                        let _ = ui_tx.send(HostUiEvent::ControllerChanged(None));
+                    }
+                }
+                HostCtrl::Input { peer_id, ev } => {
+                    // Strict single-controller enforcement!
+                    if controller.as_ref().map(|(id, _)| id.as_str()) == Some(peer_id.as_str()) {
+                        input::inject_input(&ev);
+                    }
+                }
+                HostCtrl::DrawStroke { from_peer_id, seg } => {
+                    // Render on host's own desktop overlay AND broadcast to all other viewers.
+                    host_overlay.add_stroke(seg.clone());
+                    let wire = RemoteControlMsg::DrawStroke {
+                        x0: seg.x0,
+                        y0: seg.y0,
+                        x1: seg.x1,
+                        y1: seg.y1,
+                        color: seg.color,
+                        width: seg.width,
+                        ttl_ms: seg.ttl_ms,
+                    };
+                    for v_pid in viewers.keys() {
+                        if v_pid != &from_peer_id {
+                            send_ctrl_to(&rt_cmd_tx, v_pid, &wire);
+                        }
                     }
                 }
                 HostCtrl::ForceIdr => {
@@ -165,25 +479,40 @@ fn run_host_loop(
                     loss_pct = l;
                 }
                 HostCtrl::Stop => {
-                    if let Some(vp) = viewer_peer.take() {
-                        if let Some(payload) = encode_ctrl(&RemoteControlMsg::HostStopped) {
-                            let _ = rt_cmd_tx.send(KernelCmd::SendData {
-                                dst_peer_id: vp,
-                                class: TrafficClass::Realtime,
-                                payload,
-                            });
-                        }
+                    for v_pid in viewers.keys() {
+                        send_ctrl_to(&rt_cmd_tx, v_pid, &RemoteControlMsg::HostStopped);
                     }
+                    host_overlay.close();
                     return;
                 }
             }
         }
 
-        let Some(ref target_peer) = viewer_peer else {
-            // Idle while sharing is enabled but no viewer is attached (zero GPU/CPU cost).
+        // Reap crashed / abnormally disconnected viewers (>6s without ViewerHeartbeat).
+        let stale: Vec<String> = viewers
+            .iter()
+            .filter(|(_, ts)| now.duration_since(**ts) > VIEWER_TIMEOUT)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !stale.is_empty() {
+            for pid in stale {
+                viewers.remove(&pid);
+                logger::warn("remote", format!("观察者心跳超时，已清理残留：{pid}"));
+                if controller.as_ref().map(|(id, _)| id.as_str()) == Some(pid.as_str()) {
+                    controller = None;
+                    let _ = ui_tx.send(HostUiEvent::ControllerChanged(None));
+                }
+            }
+            let _ = ui_tx.send(HostUiEvent::ViewerCountChanged(viewers.len()));
+            if viewers.is_empty() {
+                encoder = None;
+            }
+        }
+
+        if viewers.is_empty() {
             thread::sleep(Duration::from_millis(30));
             continue;
-        };
+        }
 
         if capturer.is_none() {
             match DxgiCapturer::new() {
@@ -207,14 +536,14 @@ fn run_host_loop(
             ) {
                 Ok(enc) => {
                     let negotiated = enc.params().clone();
-                    if let Some(payload) = encode_ctrl(&RemoteControlMsg::StreamStarted {
-                        params: negotiated,
-                    }) {
-                        let _ = rt_cmd_tx.send(KernelCmd::SendData {
-                            dst_peer_id: target_peer.clone(),
-                            class: TrafficClass::Realtime,
-                            payload,
-                        });
+                    for v_pid in viewers.keys() {
+                        send_ctrl_to(
+                            &rt_cmd_tx,
+                            v_pid,
+                            &RemoteControlMsg::StreamStarted {
+                                params: negotiated.clone(),
+                            },
+                        );
                     }
                     encoder = Some(enc);
                     need_idr = true;
@@ -228,7 +557,6 @@ fn run_host_loop(
         }
         let enc = encoder.as_mut().unwrap();
 
-        // Pace capture to requested FPS.
         let frame_interval = Duration::from_micros(1_000_000 / enc.params().fps.max(15) as u64);
         let elapsed = last_encode_at.elapsed();
         let timeout_ms = if elapsed < frame_interval {
@@ -249,34 +577,27 @@ fn run_host_loop(
 
         let mut tex_to_encode = None;
         if let Some(frame) = acquired {
-            // Decoupled hardware cursor shape & position sent over Realtime queue.
             if let Some(shape) = frame.cursor_shape {
-                if let Some(payload) = encode_ctrl(&RemoteControlMsg::CursorShape {
+                let msg = RemoteControlMsg::CursorShape {
                     hash: shape.hash,
                     width: shape.width,
                     height: shape.height,
                     hot_x: shape.hot_x,
                     hot_y: shape.hot_y,
                     bgra: shape.bgra,
-                }) {
-                    let _ = rt_cmd_tx.send(KernelCmd::SendData {
-                        dst_peer_id: target_peer.clone(),
-                        class: TrafficClass::Realtime,
-                        payload,
-                    });
+                };
+                for v_pid in viewers.keys() {
+                    send_ctrl_to(&rt_cmd_tx, v_pid, &msg);
                 }
             }
             if let Some(pos) = frame.cursor_pos {
-                if let Some(payload) = encode_ctrl(&RemoteControlMsg::CursorPos {
+                let msg = RemoteControlMsg::CursorPos {
                     x_norm: pos.x_norm,
                     y_norm: pos.y_norm,
                     visible: pos.visible,
-                }) {
-                    let _ = rt_cmd_tx.send(KernelCmd::SendData {
-                        dst_peer_id: target_peer.clone(),
-                        class: TrafficClass::Realtime,
-                        payload,
-                    });
+                };
+                for v_pid in viewers.keys() {
+                    send_ctrl_to(&rt_cmd_tx, v_pid, &msg);
                 }
             }
             if frame.has_image_update || need_idr {
@@ -306,11 +627,13 @@ fn run_host_loop(
                             min_parity,
                         );
                         for shard in shards {
-                            let _ = bulk_cmd_tx.send(KernelCmd::SendData {
-                                dst_peer_id: target_peer.clone(),
-                                class: TrafficClass::Stream,
-                                payload: shard,
-                            });
+                            for v_pid in viewers.keys() {
+                                let _ = bulk_cmd_tx.send(KernelCmd::SendData {
+                                    dst_peer_id: v_pid.clone(),
+                                    class: TrafficClass::Stream,
+                                    payload: shard.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -321,19 +644,27 @@ fn run_host_loop(
             }
         }
     }
+
+    host_overlay.close();
 }
 
-/// Runs on the controller (viewer) PC: receives `OTRV` shards -> RS FEC -> DX11 Viewer window.
+/// Runs on the viewer/controller PC: views shared desktop, draws fading annotations,
+/// and optionally requests/releases exclusive control permission.
 pub struct RemoteViewerSession {
     pub host_peer_id: String,
     pub host_name: String,
     pub params: StreamParams,
+    pub control_state: ViewerControlState,
+    pub pen_enabled: bool,
+    pub pen_color: [u8; 3],
+    pub pen_ttl_ms: u32,
     rt_cmd_tx: UnboundedSender<KernelCmd>,
     viewer: ViewerHandle,
     fec_rx: VideoFecReceiver,
     closed_flag: Arc<AtomicBool>,
     fps_counter: u32,
     last_stat_at: Instant,
+    last_hb_at: Instant,
     pub current_fps: u32,
     pub rtt_ms: Arc<AtomicU32>,
 }
@@ -349,8 +680,10 @@ impl RemoteViewerSession {
         let closed_cb = Arc::clone(&closed_flag);
         let input_tx = rt_cmd_tx.clone();
         let input_peer = host_peer_id.clone();
+        let stroke_tx = rt_cmd_tx.clone();
+        let stroke_peer = host_peer_id.clone();
 
-        let title = format!("oneTable 远程控制 · {host_name}（F11 全屏）");
+        let title = format!("oneTable 远程桌面 · {host_name}（只读查看 · F11 全屏）");
         let viewer = spawn_viewer_window(
             title,
             params.width,
@@ -364,12 +697,28 @@ impl RemoteViewerSession {
                     });
                 }
             },
+            move |seg: StrokeSeg| {
+                if let Some(payload) = encode_ctrl(&RemoteControlMsg::DrawStroke {
+                    x0: seg.x0,
+                    y0: seg.y0,
+                    x1: seg.x1,
+                    y1: seg.y1,
+                    color: seg.color,
+                    width: seg.width,
+                    ttl_ms: seg.ttl_ms,
+                }) {
+                    let _ = stroke_tx.send(KernelCmd::SendData {
+                        dst_peer_id: stroke_peer.clone(),
+                        class: TrafficClass::Realtime,
+                        payload,
+                    });
+                }
+            },
             move || {
                 closed_cb.store(true, Ordering::SeqCst);
             },
         );
 
-        // Request host to begin streaming with desired params.
         if let Some(payload) = encode_ctrl(&RemoteControlMsg::StartWatch {
             params: params.clone(),
         }) {
@@ -384,12 +733,17 @@ impl RemoteViewerSession {
             host_peer_id,
             host_name,
             params,
+            control_state: ViewerControlState::ViewOnly,
+            pen_enabled: false,
+            pen_color: [239, 68, 68],
+            pen_ttl_ms: 3000,
             rt_cmd_tx,
             viewer,
             fec_rx: VideoFecReceiver::new(),
             closed_flag,
             fps_counter: 0,
             last_stat_at: Instant::now(),
+            last_hb_at: Instant::now(),
             current_fps: 0,
             rtt_ms: Arc::new(AtomicU32::new(20)),
         }
@@ -397,6 +751,48 @@ impl RemoteViewerSession {
 
     pub fn is_closed(&self) -> bool {
         self.closed_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn request_control(&mut self, my_name: String) {
+        if self.control_state != ViewerControlState::ViewOnly {
+            return;
+        }
+        self.control_state = ViewerControlState::Requesting;
+        if let Some(payload) = encode_ctrl(&RemoteControlMsg::RequestControl {
+            requester_name: my_name,
+        }) {
+            let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
+                dst_peer_id: self.host_peer_id.clone(),
+                class: TrafficClass::Realtime,
+                payload,
+            });
+        }
+    }
+
+    pub fn release_control(&mut self) {
+        if self.control_state == ViewerControlState::ViewOnly {
+            return;
+        }
+        self.control_state = ViewerControlState::ViewOnly;
+        self.viewer.send(ViewerCmd::SetControlEnabled(false));
+        if let Some(payload) = encode_ctrl(&RemoteControlMsg::ReleaseControl) {
+            let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
+                dst_peer_id: self.host_peer_id.clone(),
+                class: TrafficClass::Realtime,
+                payload,
+            });
+        }
+    }
+
+    pub fn set_pen(&mut self, enabled: bool, color: [u8; 3], ttl_ms: u32) {
+        self.pen_enabled = enabled;
+        self.pen_color = color;
+        self.pen_ttl_ms = ttl_ms;
+        self.viewer.send(ViewerCmd::SetPenMode {
+            enabled,
+            color,
+            ttl_ms,
+        });
     }
 
     pub fn update_params(&mut self, params: StreamParams) {
@@ -415,12 +811,48 @@ impl RemoteViewerSession {
         self.viewer.send(ViewerCmd::ToggleFullscreen);
     }
 
-    pub fn handle_ctrl_from_host(&mut self, msg: RemoteControlMsg) -> bool {
+    /// Returns `(keep_open, optional_status_message)`.
+    pub fn handle_ctrl_from_host(&mut self, msg: RemoteControlMsg) -> (bool, Option<String>) {
         match msg {
             RemoteControlMsg::StreamStarted { params } => {
                 self.params = params;
                 self.fec_rx.reset_for_idr();
-                true
+                (true, None)
+            }
+            RemoteControlMsg::ControlGranted => {
+                self.control_state = ViewerControlState::Controlling;
+                self.viewer.send(ViewerCmd::SetControlEnabled(true));
+                (true, Some("已获得远程控制权限".to_string()))
+            }
+            RemoteControlMsg::ControlDenied { reason } => {
+                self.control_state = ViewerControlState::ViewOnly;
+                self.viewer.send(ViewerCmd::SetControlEnabled(false));
+                (true, Some(reason))
+            }
+            RemoteControlMsg::ControlRevoked { reason } => {
+                self.control_state = ViewerControlState::ViewOnly;
+                self.viewer.send(ViewerCmd::SetControlEnabled(false));
+                (true, Some(reason))
+            }
+            RemoteControlMsg::DrawStroke {
+                x0,
+                y0,
+                x1,
+                y1,
+                color,
+                width,
+                ttl_ms,
+            } => {
+                self.viewer.send(ViewerCmd::AddStroke(StrokeSeg {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    color,
+                    width,
+                    ttl_ms,
+                }));
+                (true, None)
             }
             RemoteControlMsg::CursorShape {
                 width,
@@ -437,13 +869,13 @@ impl RemoteViewerSession {
                     hot_y,
                     bgra,
                 });
-                true
+                (true, None)
             }
             RemoteControlMsg::HostStopped => {
                 self.viewer.send(ViewerCmd::Close);
-                false
+                (false, Some("对方已停止桌面共享".to_string()))
             }
-            _ => true,
+            _ => (true, None),
         }
     }
 
@@ -455,6 +887,16 @@ impl RemoteViewerSession {
 
     pub fn poll_tick(&mut self, rtt_ms: u32) {
         self.rtt_ms.store(rtt_ms, Ordering::Relaxed);
+        if self.last_hb_at.elapsed() >= VIEWER_HB_INTERVAL {
+            self.last_hb_at = Instant::now();
+            if let Some(payload) = encode_ctrl(&RemoteControlMsg::ViewerHeartbeat) {
+                let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
+                    dst_peer_id: self.host_peer_id.clone(),
+                    class: TrafficClass::Realtime,
+                    payload,
+                });
+            }
+        }
         if let Some(act) = self.fec_rx.poll_timeout(rtt_ms) {
             self.process_fec_actions(vec![act]);
         }
@@ -462,15 +904,24 @@ impl RemoteViewerSession {
             self.current_fps = self.fps_counter;
             self.fps_counter = 0;
             self.last_stat_at = Instant::now();
+            let mode_str = if self.pen_enabled {
+                "画笔涂鸦中"
+            } else {
+                match self.control_state {
+                    ViewerControlState::ViewOnly => "只读查看",
+                    ViewerControlState::Requesting => "请求控制中…",
+                    ViewerControlState::Controlling => "控制中",
+                }
+            };
             let title = format!(
-                "oneTable 远程控制 · {} · {} {}x{} · {} FPS · {} ms · FEC恢复 {}（F11 全屏）",
+                "oneTable 远程桌面 · {} [{}] · {} {}x{} · {} FPS · {} ms（F11 全屏）",
                 self.host_name,
+                mode_str,
                 self.params.codec.label(),
                 self.params.width,
                 self.params.height,
                 self.current_fps,
                 rtt_ms,
-                self.fec_rx.frames_recovered_fec,
             );
             self.viewer.send(ViewerCmd::UpdateTitle(title));
         }
@@ -504,6 +955,15 @@ impl RemoteViewerSession {
     }
 
     pub fn stop(&self) {
+        if self.control_state != ViewerControlState::ViewOnly {
+            if let Some(payload) = encode_ctrl(&RemoteControlMsg::ReleaseControl) {
+                let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
+                    dst_peer_id: self.host_peer_id.clone(),
+                    class: TrafficClass::Realtime,
+                    payload,
+                });
+            }
+        }
         if let Some(payload) = encode_ctrl(&RemoteControlMsg::StopWatch) {
             let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
                 dst_peer_id: self.host_peer_id.clone(),

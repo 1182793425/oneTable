@@ -9,7 +9,10 @@
 
 use std::sync::mpsc::Sender;
 
-use super::proto::{RemoteInputEvent, VideoCodec};
+use super::{
+    overlay::StrokeSeg,
+    proto::{RemoteInputEvent, VideoCodec},
+};
 
 pub enum ViewerCmd {
     /// Compressed Annex B frame ready for MFT hardware decoding + immediate GPU presentation.
@@ -27,6 +30,16 @@ pub enum ViewerCmd {
         hot_y: u32,
         bgra: Vec<u8>,
     },
+    /// Enable/disable sending mouse & keyboard control events to the host.
+    SetControlEnabled(bool),
+    /// Enable/disable collaborative pen drawing mode on the viewer window.
+    SetPenMode {
+        enabled: bool,
+        color: [u8; 3],
+        ttl_ms: u32,
+    },
+    /// Render a fading stroke received from the host / another viewer.
+    AddStroke(StrokeSeg),
     /// Update window title with live FPS / RTT / bitrate stats.
     UpdateTitle(String),
     /// Toggle borderless fullscreen mode.
@@ -51,6 +64,7 @@ pub fn spawn_viewer_window(
     width: u32,
     height: u32,
     on_input: impl Fn(RemoteInputEvent) + Send + 'static,
+    on_stroke: impl Fn(StrokeSeg) + Send + 'static,
     on_closed: impl Fn() + Send + 'static,
 ) -> ViewerHandle {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
@@ -58,12 +72,14 @@ pub fn spawn_viewer_window(
     #[cfg(windows)]
     {
         std::thread::spawn(move || {
-            win_view::run_viewer_thread(title, width, height, cmd_rx, on_input, on_closed);
+            win_view::run_viewer_thread(
+                title, width, height, cmd_rx, on_input, on_stroke, on_closed,
+            );
         });
     }
     #[cfg(not(windows))]
     {
-        let _ = (title, width, height, cmd_rx, on_input, on_closed);
+        let _ = (title, width, height, cmd_rx, on_input, on_stroke, on_closed);
     }
 
     ViewerHandle { cmd_tx }
@@ -79,7 +95,7 @@ mod win_view {
     use windows::{
         core::{Interface, PCWSTR},
         Win32::{
-            Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+            Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
             Graphics::{
                 Direct3D::{
                     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -110,8 +126,8 @@ mod win_view {
                     DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 },
                 Gdi::{
-                    CreateBitmap, DeleteObject, GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
-                    MONITOR_DEFAULTTONEAREST,
+                    ClientToScreen, CreateBitmap, DeleteObject, GetMonitorInfoW, MonitorFromWindow,
+                    MONITORINFO, MONITOR_DEFAULTTONEAREST,
                 },
             },
             System::LibraryLoader::GetModuleHandleW,
@@ -127,7 +143,7 @@ mod win_view {
                     SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE,
                     WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
                     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
+                    WM_MOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
                     WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
                 },
             },
@@ -138,6 +154,7 @@ mod win_view {
         logger,
         remote::{
             decoder::MftHardwareDecoder,
+            overlay::{spawn_rect_overlay, OverlayHandle, StrokeSeg},
             proto::RemoteInputEvent,
         },
     };
@@ -150,8 +167,17 @@ mod win_view {
 
     struct WindowCallbacks {
         on_input: Box<dyn Fn(RemoteInputEvent)>,
+        on_stroke: Box<dyn Fn(StrokeSeg)>,
+        overlay: OverlayHandle,
+        control_enabled: bool,
+        pen_enabled: bool,
+        pen_drawing: bool,
+        pen_last: Option<(f32, f32)>,
+        pen_color: [u8; 3],
+        pen_ttl_ms: u32,
         closed: bool,
         resized: Option<(u32, u32)>,
+        moved_or_sized: bool,
         toggle_fullscreen: bool,
         custom_cursor: Option<HICON>,
     }
@@ -470,10 +496,15 @@ mod win_view {
                     if w > 0 && h > 0 {
                         cb.resized = Some((w, h));
                     }
+                    cb.moved_or_sized = true;
+                    return LRESULT(0);
+                }
+                WM_MOVE => {
+                    cb.moved_or_sized = true;
                     return LRESULT(0);
                 }
                 WM_SETCURSOR => {
-                    if (lparam.0 & 0xffff) == 1 {
+                    if (lparam.0 & 0xffff) == 1 && !cb.pen_enabled {
                         if let Some(cur) = cb.custom_cursor {
                             SetCursor(HCURSOR(cur.0));
                             return LRESULT(1);
@@ -487,50 +518,117 @@ mod win_view {
                     let ch = (rc.bottom - rc.top).max(1) as f32;
                     let x = (lparam.0 & 0xffff) as i16 as f32;
                     let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
-                    (cb.on_input)(RemoteInputEvent::MouseMoveAbs {
-                        x_norm: (x / cw).clamp(0.0, 1.0),
-                        y_norm: (y / ch).clamp(0.0, 1.0),
-                    });
+                    let nx = (x / cw).clamp(0.0, 1.0);
+                    let ny = (y / ch).clamp(0.0, 1.0);
+                    if cb.pen_enabled {
+                        if cb.pen_drawing {
+                            if let Some((lx, ly)) = cb.pen_last {
+                                let seg = StrokeSeg {
+                                    x0: lx,
+                                    y0: ly,
+                                    x1: nx,
+                                    y1: ny,
+                                    color: cb.pen_color,
+                                    width: 3.0,
+                                    ttl_ms: cb.pen_ttl_ms,
+                                };
+                                cb.overlay.add_stroke(seg.clone());
+                                (cb.on_stroke)(seg);
+                            }
+                            cb.pen_last = Some((nx, ny));
+                        }
+                    } else if cb.control_enabled {
+                        (cb.on_input)(RemoteInputEvent::MouseMoveAbs {
+                            x_norm: nx,
+                            y_norm: ny,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_LBUTTONDOWN => {
-                    (cb.on_input)(RemoteInputEvent::MouseButton { button: 0, down: true });
+                    if cb.pen_enabled {
+                        let mut rc = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let cw = (rc.right - rc.left).max(1) as f32;
+                        let ch = (rc.bottom - rc.top).max(1) as f32;
+                        let x = (lparam.0 & 0xffff) as i16 as f32;
+                        let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+                        cb.pen_drawing = true;
+                        cb.pen_last = Some(((x / cw).clamp(0.0, 1.0), (y / ch).clamp(0.0, 1.0)));
+                    } else if cb.control_enabled {
+                        (cb.on_input)(RemoteInputEvent::MouseButton {
+                            button: 0,
+                            down: true,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP => {
-                    (cb.on_input)(RemoteInputEvent::MouseButton { button: 0, down: false });
+                    if cb.pen_enabled {
+                        cb.pen_drawing = false;
+                        cb.pen_last = None;
+                    } else if cb.control_enabled {
+                        (cb.on_input)(RemoteInputEvent::MouseButton {
+                            button: 0,
+                            down: false,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_RBUTTONDOWN => {
-                    (cb.on_input)(RemoteInputEvent::MouseButton { button: 1, down: true });
+                    if cb.control_enabled && !cb.pen_enabled {
+                        (cb.on_input)(RemoteInputEvent::MouseButton {
+                            button: 1,
+                            down: true,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_RBUTTONUP => {
-                    (cb.on_input)(RemoteInputEvent::MouseButton { button: 1, down: false });
+                    if cb.control_enabled && !cb.pen_enabled {
+                        (cb.on_input)(RemoteInputEvent::MouseButton {
+                            button: 1,
+                            down: false,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_MBUTTONDOWN => {
-                    (cb.on_input)(RemoteInputEvent::MouseButton { button: 2, down: true });
+                    if cb.control_enabled && !cb.pen_enabled {
+                        (cb.on_input)(RemoteInputEvent::MouseButton {
+                            button: 2,
+                            down: true,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_MBUTTONUP => {
-                    (cb.on_input)(RemoteInputEvent::MouseButton { button: 2, down: false });
+                    if cb.control_enabled && !cb.pen_enabled {
+                        (cb.on_input)(RemoteInputEvent::MouseButton {
+                            button: 2,
+                            down: false,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_MOUSEWHEEL => {
-                    let delta = ((wparam.0 >> 16) & 0xffff) as i16;
-                    (cb.on_input)(RemoteInputEvent::MouseWheel {
-                        delta_y: delta,
-                        delta_x: 0,
-                    });
+                    if cb.control_enabled && !cb.pen_enabled {
+                        let delta = ((wparam.0 >> 16) & 0xffff) as i16;
+                        (cb.on_input)(RemoteInputEvent::MouseWheel {
+                            delta_y: delta,
+                            delta_x: 0,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_MOUSEHWHEEL => {
-                    let delta = ((wparam.0 >> 16) & 0xffff) as i16;
-                    (cb.on_input)(RemoteInputEvent::MouseWheel {
-                        delta_y: 0,
-                        delta_x: delta,
-                    });
+                    if cb.control_enabled && !cb.pen_enabled {
+                        let delta = ((wparam.0 >> 16) & 0xffff) as i16;
+                        (cb.on_input)(RemoteInputEvent::MouseWheel {
+                            delta_y: 0,
+                            delta_x: delta,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -539,14 +637,16 @@ mod win_view {
                         cb.toggle_fullscreen = true;
                         return LRESULT(0);
                     }
-                    let scan = ((lparam.0 >> 16) & 0xff) as u16;
-                    let extended = ((lparam.0 >> 24) & 1) != 0;
-                    (cb.on_input)(RemoteInputEvent::Key {
-                        vk,
-                        scan,
-                        extended,
-                        down: true,
-                    });
+                    if cb.control_enabled && !cb.pen_enabled {
+                        let scan = ((lparam.0 >> 16) & 0xff) as u16;
+                        let extended = ((lparam.0 >> 24) & 1) != 0;
+                        (cb.on_input)(RemoteInputEvent::Key {
+                            vk,
+                            scan,
+                            extended,
+                            down: true,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
@@ -554,14 +654,16 @@ mod win_view {
                     if vk == VK_F11.0 {
                         return LRESULT(0);
                     }
-                    let scan = ((lparam.0 >> 16) & 0xff) as u16;
-                    let extended = ((lparam.0 >> 24) & 1) != 0;
-                    (cb.on_input)(RemoteInputEvent::Key {
-                        vk,
-                        scan,
-                        extended,
-                        down: false,
-                    });
+                    if cb.control_enabled && !cb.pen_enabled {
+                        let scan = ((lparam.0 >> 16) & 0xff) as u16;
+                        let extended = ((lparam.0 >> 24) & 1) != 0;
+                        (cb.on_input)(RemoteInputEvent::Key {
+                            vk,
+                            scan,
+                            extended,
+                            down: false,
+                        });
+                    }
                     return LRESULT(0);
                 }
                 _ => {}
@@ -570,12 +672,21 @@ mod win_view {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
+    unsafe fn client_screen_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let mut pt = POINT { x: rc.left, y: rc.top };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        (pt.x, pt.y, (rc.right - rc.left).max(16), (rc.bottom - rc.top).max(16))
+    }
+
     pub fn run_viewer_thread(
         title: String,
         init_w: u32,
         init_h: u32,
         cmd_rx: Receiver<ViewerCmd>,
         on_input: impl Fn(RemoteInputEvent) + Send + 'static,
+        on_stroke: impl Fn(StrokeSeg) + Send + 'static,
         on_closed: impl Fn() + Send + 'static,
     ) {
         unsafe {
@@ -612,10 +723,23 @@ mod win_view {
                 return;
             };
 
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let (ox, oy, ow, oh) = client_screen_rect(hwnd);
+            let overlay = spawn_rect_overlay(ox, oy, ow, oh);
+
             let mut callbacks = Box::new(WindowCallbacks {
                 on_input: Box::new(on_input),
+                on_stroke: Box::new(on_stroke),
+                overlay: overlay.clone(),
+                control_enabled: false,
+                pen_enabled: false,
+                pen_drawing: false,
+                pen_last: None,
+                pen_color: [239, 68, 68], // bright red default
+                pen_ttl_ms: 3000,
                 closed: false,
                 resized: None,
+                moved_or_sized: false,
                 toggle_fullscreen: false,
                 custom_cursor: None,
             });
@@ -624,7 +748,6 @@ mod win_view {
                 GWLP_USERDATA,
                 (&mut *callbacks as *mut WindowCallbacks) as isize,
             );
-            let _ = ShowWindow(hwnd, SW_SHOW);
 
             let mut renderer = match Dx11Renderer::new(hwnd, win_w as u32, win_h as u32) {
                 Ok(r) => r,
@@ -657,6 +780,13 @@ mod win_view {
                 if callbacks.toggle_fullscreen {
                     callbacks.toggle_fullscreen = false;
                     toggle_borderless_fullscreen(hwnd, &mut is_fullscreen, &mut saved_placement);
+                    callbacks.moved_or_sized = true;
+                }
+
+                if callbacks.moved_or_sized {
+                    callbacks.moved_or_sized = false;
+                    let (nx, ny, nw, nh) = client_screen_rect(hwnd);
+                    overlay.set_rect(nx, ny, nw, nh);
                 }
 
                 let mut got_work = false;
@@ -716,6 +846,25 @@ mod win_view {
                                 SetCursor(HCURSOR(new_icon.0));
                             }
                         }
+                        ViewerCmd::SetControlEnabled(en) => {
+                            callbacks.control_enabled = en;
+                        }
+                        ViewerCmd::SetPenMode {
+                            enabled,
+                            color,
+                            ttl_ms,
+                        } => {
+                            callbacks.pen_enabled = enabled;
+                            callbacks.pen_color = color;
+                            callbacks.pen_ttl_ms = ttl_ms;
+                            if !enabled {
+                                callbacks.pen_drawing = false;
+                                callbacks.pen_last = None;
+                            }
+                        }
+                        ViewerCmd::AddStroke(seg) => {
+                            overlay.add_stroke(seg);
+                        }
                         ViewerCmd::UpdateTitle(t) => {
                             let tw = to_wide(&t);
                             let _ = SetWindowTextW(hwnd, PCWSTR(tw.as_ptr()));
@@ -740,6 +889,7 @@ mod win_view {
                 }
             }
 
+            overlay.close();
             if let Some(cur) = callbacks.custom_cursor.take() {
                 let _ = DestroyIcon(cur);
             }
