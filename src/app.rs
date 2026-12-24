@@ -2789,6 +2789,135 @@ impl OneTableApp {
 
         self.render_status_bar(ctx);
 
+        // Docked bottom Voice Control Bar (sits cleanly right above the status bar when joined voice)
+        if self.voice.is_some() {
+            let mut settings_changed = false;
+            let self_lvl = self.voice.as_ref().map(|v| v.self_level()).unwrap_or(0.0);
+            let self_spk = self
+                .voice
+                .as_ref()
+                .map(|v| v.is_self_speaking())
+                .unwrap_or(false);
+            egui::TopBottomPanel::bottom("room_voice_bar")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(245, 247, 250))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(228, 228, 231),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.spacing_mut().slider_width = 76.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let mute_lbl = if self.voice_settings.mic_muted {
+                            "已闭麦"
+                        } else if self_spk {
+                            "讲话中"
+                        } else {
+                            "开麦中"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(mute_lbl).size(11.5).color(
+                                        if self.voice_settings.mic_muted {
+                                            egui::Color32::from_rgb(220, 38, 38)
+                                        } else if self_spk {
+                                            egui::Color32::from_rgb(22, 163, 74)
+                                        } else {
+                                            egui::Color32::from_rgb(24, 24, 27)
+                                        },
+                                    ),
+                                )
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            self.voice_settings.mic_muted = !self.voice_settings.mic_muted;
+                            settings_changed = true;
+                        }
+
+                        // Live mini mic level meter
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(26.0, 6.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(
+                            bar_rect,
+                            egui::CornerRadius::same(2),
+                            egui::Color32::from_rgb(220, 224, 228),
+                        );
+                        let fill_w =
+                            (bar_rect.width() * (self_lvl * 3.5).clamp(0.0, 1.0)).max(0.0);
+                        if fill_w > 0.5 {
+                            let r = egui::Rect::from_min_size(
+                                bar_rect.min,
+                                egui::vec2(fill_w, bar_rect.height()),
+                            );
+                            p.rect_filled(
+                                r,
+                                egui::CornerRadius::same(2),
+                                egui::Color32::from_rgb(22, 163, 74),
+                            );
+                        }
+
+                        ui.label(egui::RichText::new("麦克风").size(11.5));
+                        let mut mic_pct =
+                            (self.voice_settings.mic_volume * 100.0).round() as u32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut mic_pct, 0..=200)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            self.voice_settings.mic_volume = (mic_pct as f32) / 100.0;
+                            settings_changed = true;
+                        }
+
+                        ui.label(egui::RichText::new("总音量").size(11.5));
+                        let mut out_pct =
+                            (self.voice_settings.master_volume * 100.0).round() as u32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut out_pct, 0..=200)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            self.voice_settings.master_volume = (out_pct as f32) / 100.0;
+                            settings_changed = true;
+                        }
+
+                        if ui
+                            .checkbox(&mut self.voice_settings.enable_denoise, "智能降噪")
+                            .on_hover_text("RNNoise 神经网络实时降噪（抑制键盘声/风扇声/环境底噪）")
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.voice_settings.enable_aec, "回声消除")
+                            .on_hover_text("NLMS 自适应声学回声消除（外放防重音回声）")
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                    });
+                });
+            if settings_changed {
+                if let Some(v) = &self.voice {
+                    v.update_settings(self.voice_settings.clone());
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+
         // Tabbed room panel: [在线成员（N）]  [聊天室]
         egui::CentralPanel::default()
             .frame(
@@ -2797,130 +2926,6 @@ impl OneTableApp {
                     .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| {
-                // Compact Voice Control Strip (shown when joined voice: mic gain, master volume, RNNoise & AEC toggles)
-                if self.voice.is_some() {
-                    let mut settings_changed = false;
-                    let self_lvl = self.voice.as_ref().map(|v| v.self_level()).unwrap_or(0.0);
-                    let self_spk = self
-                        .voice
-                        .as_ref()
-                        .map(|v| v.is_self_speaking())
-                        .unwrap_or(false);
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(240, 253, 244))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let mute_lbl = if self.voice_settings.mic_muted {
-                                    "已闭麦"
-                                } else if self_spk {
-                                    "讲话中"
-                                } else {
-                                    "开麦中"
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(mute_lbl).size(11.5).color(
-                                                if self.voice_settings.mic_muted {
-                                                    egui::Color32::from_rgb(220, 38, 38)
-                                                } else if self_spk {
-                                                    egui::Color32::from_rgb(22, 163, 74)
-                                                } else {
-                                                    egui::Color32::from_rgb(24, 24, 27)
-                                                },
-                                            ),
-                                        )
-                                        .small(),
-                                    )
-                                    .clicked()
-                                {
-                                    self.voice_settings.mic_muted = !self.voice_settings.mic_muted;
-                                    settings_changed = true;
-                                }
-
-                                // Live mini mic level meter
-                                let (bar_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(28.0, 6.0),
-                                    egui::Sense::hover(),
-                                );
-                                let p = ui.painter();
-                                p.rect_filled(
-                                    bar_rect,
-                                    egui::CornerRadius::same(2),
-                                    egui::Color32::from_rgb(220, 224, 228),
-                                );
-                                let fill_w = (bar_rect.width() * (self_lvl * 3.5).clamp(0.0, 1.0))
-                                    .max(0.0);
-                                if fill_w > 0.5 {
-                                    let r = egui::Rect::from_min_size(
-                                        bar_rect.min,
-                                        egui::vec2(fill_w, bar_rect.height()),
-                                    );
-                                    p.rect_filled(
-                                        r,
-                                        egui::CornerRadius::same(2),
-                                        egui::Color32::from_rgb(22, 163, 74),
-                                    );
-                                }
-
-                                ui.label(egui::RichText::new("麦克风").size(11.5));
-                                let mut mic_pct =
-                                    (self.voice_settings.mic_volume * 100.0).round() as u32;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut mic_pct, 0..=200)
-                                            .suffix("%")
-                                            .max_decimals(0),
-                                    )
-                                    .changed()
-                                {
-                                    self.voice_settings.mic_volume = (mic_pct as f32) / 100.0;
-                                    settings_changed = true;
-                                }
-
-                                ui.label(egui::RichText::new("总音量").size(11.5));
-                                let mut out_pct =
-                                    (self.voice_settings.master_volume * 100.0).round() as u32;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut out_pct, 0..=200)
-                                            .suffix("%")
-                                            .max_decimals(0),
-                                    )
-                                    .changed()
-                                {
-                                    self.voice_settings.master_volume = (out_pct as f32) / 100.0;
-                                    settings_changed = true;
-                                }
-
-                                if ui
-                                    .checkbox(&mut self.voice_settings.enable_denoise, "智能降噪")
-                                    .on_hover_text("RNNoise 神经网络实时降噪（抑制键盘声/风扇声/环境底噪）")
-                                    .changed()
-                                {
-                                    settings_changed = true;
-                                }
-                                if ui
-                                    .checkbox(&mut self.voice_settings.enable_aec, "回声消除")
-                                    .on_hover_text("NLMS 自适应声学回声消除（外放防重音回声）")
-                                    .changed()
-                                {
-                                    settings_changed = true;
-                                }
-                            });
-                        });
-                    if settings_changed {
-                        if let Some(v) = &self.voice {
-                            v.update_settings(self.voice_settings.clone());
-                        }
-                    }
-                    ui.add_space(6.0);
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                }
-
                 // Host remote-control status & approval banner (when sharing)
                 if let Some(host) = &mut self.remote_host {
                     let pending = host.pending_request.clone();
