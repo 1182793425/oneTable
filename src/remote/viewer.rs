@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use super::{
     overlay::StrokeSeg,
-    proto::{RemoteInputEvent, StreamParams, VideoCodec},
+    proto::{RemoteInputEvent, StreamParams},
     ViewerControlState,
 };
 
@@ -24,13 +24,12 @@ pub enum ViewerUiAction {
 }
 
 pub enum ViewerCmd {
-    /// Compressed Annex B frame ready for MFT hardware decoding + immediate GPU presentation.
-    VideoFrame {
-        codec: VideoCodec,
-        data: Vec<u8>,
-        width: u32,
-        height: u32,
-    },
+    /// Raw `OTRV` video/FEC shard delivered directly from tokio UDP loop (bypasses egui thread!).
+    RawVideoShard(Vec<u8>),
+    /// Reset FEC receiver when stream parameters change.
+    ResetFec,
+    /// Update current peer RTT (used for FEC timeout & IDR cooldown).
+    SetRttMs(u32),
     /// Update hardware cursor bitmap shape (BGRA 32bpp).
     CursorShape {
         width: u32,
@@ -43,8 +42,6 @@ pub enum ViewerCmd {
     SetControlState(ViewerControlState),
     /// Render a fading stroke received from the host / another viewer.
     AddStroke(StrokeSeg),
-    /// Update window title with live FPS / RTT / bitrate stats.
-    UpdateTitle(String),
     /// Close the viewer window cleanly.
     Close,
 }
@@ -61,10 +58,11 @@ impl ViewerHandle {
 }
 
 pub fn spawn_viewer_window(
-    title: String,
+    host_name: String,
     initial_params: StreamParams,
     on_input: impl Fn(RemoteInputEvent) + Send + 'static,
     on_stroke: impl Fn(StrokeSeg) + Send + 'static,
+    on_need_idr: impl Fn(&'static str) + Send + 'static,
     on_closed: impl Fn() + Send + 'static,
 ) -> (ViewerHandle, Receiver<ViewerUiAction>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -74,12 +72,13 @@ pub fn spawn_viewer_window(
     {
         std::thread::spawn(move || {
             win_view::run_viewer_thread(
-                title,
+                host_name,
                 initial_params,
                 cmd_rx,
                 ui_tx,
                 on_input,
                 on_stroke,
+                on_need_idr,
                 on_closed,
             );
         });
@@ -87,12 +86,13 @@ pub fn spawn_viewer_window(
     #[cfg(not(windows))]
     {
         let _ = (
-            title,
+            host_name,
             initial_params,
             cmd_rx,
             ui_tx,
             on_input,
             on_stroke,
+            on_need_idr,
             on_closed,
         );
     }
@@ -105,12 +105,13 @@ mod win_view {
     use std::{
         mem::zeroed,
         sync::mpsc::{Receiver, Sender},
+        time::{Duration, Instant},
     };
 
     use windows::{
         core::{Interface, PCWSTR},
         Win32::{
-            Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+            Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
             Graphics::{
                 Direct3D::{
                     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -147,21 +148,21 @@ mod win_view {
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
+                Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW},
                 Input::KeyboardAndMouse::{VK_F11, VK_RETURN},
                 WindowsAndMessaging::{
                     AppendMenuW, CreateIconIndirect, CreateMenu, CreatePopupMenu, CreateWindowExW,
                     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-                    DrawMenuBar, GetClientRect, GetWindowLongPtrW, GetWindowPlacement,
+                    DrawMenuBar, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
                     PeekMessageW, RegisterClassW, SetCursor, SetMenu, SetWindowLongPtrW,
-                    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-                    CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HCURSOR, HICON, HMENU, HWND_TOP,
-                    ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-                    PM_REMOVE, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW,
-                    WINDOWPLACEMENT, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-                    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-                    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-                    WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-                    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
+                    GWLP_USERDATA, GWL_STYLE, HCURSOR, HICON, HMENU, HWND_TOP, ICONINFO,
+                    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE,
+                    SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, WM_CLOSE,
+                    WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                    WM_MOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
+                    WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
                 },
             },
         },
@@ -171,6 +172,7 @@ mod win_view {
         logger,
         remote::{
             decoder::MftHardwareDecoder,
+            fec::{RecvAction, VideoFecReceiver},
             overlay::{spawn_rect_overlay, OverlayHandle, StrokeSeg},
             proto::{RemoteInputEvent, StreamParams, VideoCodec},
             ViewerControlState,
@@ -190,6 +192,13 @@ mod win_view {
     const ID_COL_YEL: usize = 2021;
     const ID_COL_GRN: usize = 2022;
     const ID_COL_BLU: usize = 2023;
+    const ID_COL_CUSTOM: usize = 2024;
+    const ID_SIZE_2: usize = 2025;
+    const ID_SIZE_4: usize = 2026;
+    const ID_SIZE_7: usize = 2027;
+    const ID_SIZE_11: usize = 2028;
+    const ID_SIZE_INC: usize = 2029;
+    const ID_SIZE_DEC: usize = 2033;
     const ID_RES_720: usize = 2030;
     const ID_RES_1080: usize = 2031;
     const ID_RES_1440: usize = 2032;
@@ -220,7 +229,9 @@ mod win_view {
         pen_drawing: bool,
         pen_last: Option<(f32, f32)>,
         pen_color: [u8; 3],
+        pen_width: f32,
         pen_ttl_ms: u32,
+        custom_colors: [COLORREF; 16],
         menu_dirty: bool,
         closed: bool,
         resized: Option<(u32, u32)>,
@@ -247,9 +258,16 @@ mod win_view {
         let ctrl_w = to_wide(ctrl_text);
         let _ = AppendMenuW(bar, ctrl_flags, ID_CTRL_TOGGLE, PCWSTR(ctrl_w.as_ptr()));
 
-        // 2. Collaborative pen toggle right on top bar
-        let pen_w = to_wide(if cb.pen_enabled { "画笔：开" } else { "画笔：关" });
-        let _ = AppendMenuW(bar, MF_STRING, ID_PEN_TOGGLE, PCWSTR(pen_w.as_ptr()));
+        // 2. Collaborative laser pen toggle (disabled & locked out while controlling!)
+        let (pen_txt, pen_flags) = if cb.control_enabled() {
+            ("画笔(控制中禁用)", MF_STRING | MF_GRAYED)
+        } else if cb.pen_enabled {
+            ("画笔：开", MF_STRING)
+        } else {
+            ("画笔：关", MF_STRING)
+        };
+        let pen_w = to_wide(pen_txt);
+        let _ = AppendMenuW(bar, pen_flags, ID_PEN_TOGGLE, PCWSTR(pen_w.as_ptr()));
 
         // 3. Pen fade duration submenu
         if let Ok(ttl_menu) = CreatePopupMenu() {
@@ -271,13 +289,13 @@ mod win_view {
             let _ = AppendMenuW(bar, MF_POPUP, ttl_menu.0 as usize, PCWSTR(title.as_ptr()));
         }
 
-        // 4. Pen color submenu
+        // 4. Pen color submenu (presets + native Windows ChooseColorW RGB picker)
         if let Ok(col_menu) = CreatePopupMenu() {
             for (id, rgb, lbl) in [
-                (ID_COL_RED, [239u8, 68, 68], "红色"),
-                (ID_COL_YEL, [234, 179, 8], "黄色"),
-                (ID_COL_GRN, [34, 197, 94], "绿色"),
-                (ID_COL_BLU, [59, 130, 246], "蓝色"),
+                (ID_COL_RED, [239u8, 68, 68], "激光红"),
+                (ID_COL_YEL, [234, 179, 8], "荧光黄"),
+                (ID_COL_GRN, [34, 197, 94], "霓虹绿"),
+                (ID_COL_BLU, [59, 130, 246], "电光蓝"),
             ] {
                 let w = to_wide(lbl);
                 let f = if cb.pen_color == rgb {
@@ -287,14 +305,39 @@ mod win_view {
                 };
                 let _ = AppendMenuW(col_menu, f, id, PCWSTR(w.as_ptr()));
             }
-            let cur_col = match cb.pen_color {
-                [239, 68, 68] => "红",
-                [234, 179, 8] => "黄",
-                [34, 197, 94] => "绿",
-                _ => "蓝",
-            };
-            let title = to_wide(&format!("颜色({cur_col})"));
+            let _ = AppendMenuW(col_menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let cust_w = to_wide("自定义颜色…");
+            let _ = AppendMenuW(col_menu, MF_STRING, ID_COL_CUSTOM, PCWSTR(cust_w.as_ptr()));
+            let title = to_wide(&format!(
+                "颜色(#{:02X}{:02X}{:02X})",
+                cb.pen_color[0], cb.pen_color[1], cb.pen_color[2]
+            ));
             let _ = AppendMenuW(bar, MF_POPUP, col_menu.0 as usize, PCWSTR(title.as_ptr()));
+        }
+
+        // 5. Pen thickness submenu (presets + fine +/-1px adjustment)
+        if let Ok(sz_menu) = CreatePopupMenu() {
+            for (id, px, lbl) in [
+                (ID_SIZE_2, 2.0f32, "细 (2px)"),
+                (ID_SIZE_4, 4.0, "中 (4px)"),
+                (ID_SIZE_7, 7.0, "粗 (7px)"),
+                (ID_SIZE_11, 11.0, "特粗 (11px)"),
+            ] {
+                let w = to_wide(lbl);
+                let f = if (cb.pen_width - px).abs() < 0.4 {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(sz_menu, f, id, PCWSTR(w.as_ptr()));
+            }
+            let _ = AppendMenuW(sz_menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let inc_w = to_wide("加粗 (+1px)");
+            let dec_w = to_wide("变细 (-1px)");
+            let _ = AppendMenuW(sz_menu, MF_STRING, ID_SIZE_INC, PCWSTR(inc_w.as_ptr()));
+            let _ = AppendMenuW(sz_menu, MF_STRING, ID_SIZE_DEC, PCWSTR(dec_w.as_ptr()));
+            let title = to_wide(&format!("粗细({:.0}px)", cb.pen_width));
+            let _ = AppendMenuW(bar, MF_POPUP, sz_menu.0 as usize, PCWSTR(title.as_ptr()));
         }
 
         // 5. Stream quality submenu (resolution / fps / bitrate / codec)
@@ -683,12 +726,14 @@ mod win_view {
                             ViewerControlState::Requesting => {}
                         },
                         ID_PEN_TOGGLE => {
-                            cb.pen_enabled = !cb.pen_enabled;
-                            if !cb.pen_enabled {
-                                cb.pen_drawing = false;
-                                cb.pen_last = None;
+                            if !cb.control_enabled() {
+                                cb.pen_enabled = !cb.pen_enabled;
+                                if !cb.pen_enabled {
+                                    cb.pen_drawing = false;
+                                    cb.pen_last = None;
+                                }
+                                cb.menu_dirty = true;
                             }
-                            cb.menu_dirty = true;
                         }
                         ID_TTL_2 | ID_TTL_3 | ID_TTL_5 | ID_TTL_8 => {
                             cb.pen_ttl_ms = match id {
@@ -706,6 +751,47 @@ mod win_view {
                                 ID_COL_GRN => [34, 197, 94],
                                 _ => [59, 130, 246],
                             };
+                            cb.menu_dirty = true;
+                        }
+                        ID_COL_CUSTOM => {
+                            let cur_cr = COLORREF(
+                                (cb.pen_color[0] as u32)
+                                    | ((cb.pen_color[1] as u32) << 8)
+                                    | ((cb.pen_color[2] as u32) << 16),
+                            );
+                            let mut cc = CHOOSECOLORW {
+                                lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                                hwndOwner: hwnd,
+                                rgbResult: cur_cr,
+                                lpCustColors: cb.custom_colors.as_mut_ptr(),
+                                Flags: CC_FULLOPEN | CC_RGBINIT,
+                                ..Default::default()
+                            };
+                            if ChooseColorW(&mut cc).as_bool() {
+                                let v = cc.rgbResult.0;
+                                cb.pen_color = [
+                                    (v & 0xff) as u8,
+                                    ((v >> 8) & 0xff) as u8,
+                                    ((v >> 16) & 0xff) as u8,
+                                ];
+                                cb.menu_dirty = true;
+                            }
+                        }
+                        ID_SIZE_2 | ID_SIZE_4 | ID_SIZE_7 | ID_SIZE_11 => {
+                            cb.pen_width = match id {
+                                ID_SIZE_2 => 2.0,
+                                ID_SIZE_4 => 4.0,
+                                ID_SIZE_7 => 7.0,
+                                _ => 11.0,
+                            };
+                            cb.menu_dirty = true;
+                        }
+                        ID_SIZE_INC => {
+                            cb.pen_width = (cb.pen_width + 1.0).min(20.0);
+                            cb.menu_dirty = true;
+                        }
+                        ID_SIZE_DEC => {
+                            cb.pen_width = (cb.pen_width - 1.0).max(1.0);
                             cb.menu_dirty = true;
                         }
                         ID_RES_720 | ID_RES_1080 | ID_RES_1440 => {
@@ -815,7 +901,7 @@ mod win_view {
                                     x1: nx,
                                     y1: ny,
                                     color: cb.pen_color,
-                                    width: 3.0,
+                                    width: cb.pen_width,
                                     ttl_ms: cb.pen_ttl_ms,
                                 };
                                 cb.overlay.add_stroke(seg.clone());
@@ -967,12 +1053,13 @@ mod win_view {
     }
 
     pub fn run_viewer_thread(
-        title: String,
+        host_name: String,
         initial_params: StreamParams,
         cmd_rx: Receiver<ViewerCmd>,
         ui_tx: Sender<ViewerUiAction>,
         on_input: impl Fn(RemoteInputEvent) + Send + 'static,
         on_stroke: impl Fn(StrokeSeg) + Send + 'static,
+        on_need_idr: impl Fn(&'static str) + Send + 'static,
         on_closed: impl Fn() + Send + 'static,
     ) {
         unsafe {
@@ -989,7 +1076,9 @@ mod win_view {
 
             let win_w = initial_params.width.clamp(640, 1280) as i32;
             let win_h = initial_params.height.clamp(360, 720) as i32;
-            let title_w = to_wide(&title);
+            let title_w = to_wide(&format!(
+                "oneTable 远程桌面 · {host_name} [只读查看]（F11 全屏）"
+            ));
 
             let Ok(hwnd) = CreateWindowExW(
                 Default::default(),
@@ -1024,7 +1113,9 @@ mod win_view {
                 pen_drawing: false,
                 pen_last: None,
                 pen_color: [239, 68, 68],
+                pen_width: 4.0,
                 pen_ttl_ms: 3000,
+                custom_colors: [COLORREF(0); 16],
                 menu_dirty: true,
                 closed: false,
                 resized: None,
@@ -1051,11 +1142,19 @@ mod win_view {
             };
 
             let mut decoder: Option<MftHardwareDecoder> = None;
+            let mut fec_rx = VideoFecReceiver::new();
+            let mut rtt_ms: u32 = 20;
+            let mut fps_counter: u32 = 0;
+            let mut last_stat_at = Instant::now();
             let mut is_fullscreen = false;
-            let mut saved_placement = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
+            let mut saved_rect = RECT {
+                left: 100,
+                top: 100,
+                right: 100 + win_w,
+                bottom: 100 + win_h,
             };
+            let mut top_hover_since: Option<Instant> = None;
+            let mut fs_menu_shown = false;
 
             let mut msg = MSG::default();
             while !callbacks.closed {
@@ -1070,7 +1169,9 @@ mod win_view {
 
                 if callbacks.toggle_fullscreen {
                     callbacks.toggle_fullscreen = false;
-                    toggle_borderless_fullscreen(hwnd, &mut is_fullscreen, &mut saved_placement);
+                    toggle_borderless_fullscreen(hwnd, &mut is_fullscreen, &mut saved_rect);
+                    top_hover_since = None;
+                    fs_menu_shown = false;
                     if is_fullscreen {
                         let _ = SetMenu(hwnd, None);
                     } else if let Some(m) = active_menu {
@@ -1080,11 +1181,37 @@ mod win_view {
                     callbacks.moved_or_sized = true;
                 }
 
+                // In fullscreen mode: hover cursor at top edge for 2 seconds to reveal menu bar.
+                if is_fullscreen {
+                    let mut pt = POINT::default();
+                    let mut wrc = RECT::default();
+                    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut wrc).is_ok() {
+                        if pt.y <= wrc.top + 10 && pt.x >= wrc.left && pt.x <= wrc.right {
+                            let since = *top_hover_since.get_or_insert_with(Instant::now);
+                            if !fs_menu_shown && since.elapsed() >= Duration::from_secs(2) {
+                                if let Some(m) = active_menu {
+                                    let _ = SetMenu(hwnd, m);
+                                    let _ = DrawMenuBar(hwnd);
+                                    fs_menu_shown = true;
+                                    callbacks.moved_or_sized = true;
+                                }
+                            }
+                        } else if fs_menu_shown && pt.y > wrc.top + 64 {
+                            let _ = SetMenu(hwnd, None);
+                            fs_menu_shown = false;
+                            top_hover_since = None;
+                            callbacks.moved_or_sized = true;
+                        } else if !fs_menu_shown {
+                            top_hover_since = None;
+                        }
+                    }
+                }
+
                 if callbacks.menu_dirty {
                     callbacks.menu_dirty = false;
                     if let Some(new_m) = build_viewer_menu(&callbacks) {
                         let old = active_menu.replace(new_m);
-                        if !is_fullscreen {
+                        if !is_fullscreen || fs_menu_shown {
                             let _ = SetMenu(hwnd, new_m);
                             let _ = DrawMenuBar(hwnd);
                         }
@@ -1105,42 +1232,56 @@ mod win_view {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     got_work = true;
                     match cmd {
-                        ViewerCmd::VideoFrame {
-                            codec,
-                            data,
-                            width,
-                            height,
-                        } => {
-                            let need_new = decoder
-                                .as_ref()
-                                .map(|d| d.codec != codec)
-                                .unwrap_or(true);
-                            if need_new {
-                                match MftHardwareDecoder::new(
-                                    &renderer.device,
-                                    codec,
-                                    width,
-                                    height,
-                                ) {
-                                    Ok(d) => decoder = Some(d),
-                                    Err(e) => {
-                                        logger::error("remote", format!("创建硬解码器失败：{e}"));
-                                        continue;
+                        ViewerCmd::RawVideoShard(pkt) => {
+                            for act in fec_rx.push_packet(&pkt, rtt_ms) {
+                                match act {
+                                    RecvAction::FrameReady(frame) => {
+                                        fps_counter += 1;
+                                        let need_new = decoder
+                                            .as_ref()
+                                            .map(|d| d.codec != frame.codec)
+                                            .unwrap_or(true);
+                                        if need_new {
+                                            match MftHardwareDecoder::new(
+                                                &renderer.device,
+                                                frame.codec,
+                                                callbacks.params.width,
+                                                callbacks.params.height,
+                                            ) {
+                                                Ok(d) => decoder = Some(d),
+                                                Err(e) => {
+                                                    logger::error(
+                                                        "remote",
+                                                        format!("创建硬解码器失败：{e}"),
+                                                    );
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref mut dec) = decoder {
+                                            if let Ok(frames) = dec.decode_frame(&frame.data) {
+                                                for f in frames {
+                                                    renderer.present_nv12(
+                                                        &f.texture,
+                                                        f.subresource_idx,
+                                                        f.width,
+                                                        f.height,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    RecvAction::NeedIdr(reason) => {
+                                        on_need_idr(reason);
                                     }
                                 }
                             }
-                            if let Some(ref mut dec) = decoder {
-                                if let Ok(frames) = dec.decode_frame(&data) {
-                                    for f in frames {
-                                        renderer.present_nv12(
-                                            &f.texture,
-                                            f.subresource_idx,
-                                            f.width,
-                                            f.height,
-                                        );
-                                    }
-                                }
-                            }
+                        }
+                        ViewerCmd::ResetFec => {
+                            fec_rx.reset_for_idr();
+                        }
+                        ViewerCmd::SetRttMs(r) => {
+                            rtt_ms = r;
                         }
                         ViewerCmd::CursorShape {
                             width,
@@ -1160,14 +1301,16 @@ mod win_view {
                         }
                         ViewerCmd::SetControlState(st) => {
                             callbacks.control_state = st;
+                            // Entering control mode automatically disables & locks out pen!
+                            if st == ViewerControlState::Controlling {
+                                callbacks.pen_enabled = false;
+                                callbacks.pen_drawing = false;
+                                callbacks.pen_last = None;
+                            }
                             callbacks.menu_dirty = true;
                         }
                         ViewerCmd::AddStroke(seg) => {
                             overlay.add_stroke(seg);
-                        }
-                        ViewerCmd::UpdateTitle(t) => {
-                            let tw = to_wide(&t);
-                            let _ = SetWindowTextW(hwnd, PCWSTR(tw.as_ptr()));
                         }
                         ViewerCmd::Close => {
                             callbacks.closed = true;
@@ -1177,8 +1320,39 @@ mod win_view {
                     }
                 }
 
+                if let Some(RecvAction::NeedIdr(reason)) = fec_rx.poll_timeout(rtt_ms) {
+                    on_need_idr(reason);
+                }
+
+                if last_stat_at.elapsed() >= Duration::from_secs(1) {
+                    let fps = fps_counter;
+                    fps_counter = 0;
+                    last_stat_at = Instant::now();
+                    let mode_str = if callbacks.pen_enabled {
+                        "画笔涂鸦中"
+                    } else {
+                        match callbacks.control_state {
+                            ViewerControlState::ViewOnly => "只读查看",
+                            ViewerControlState::Requesting => "请求控制中…",
+                            ViewerControlState::Controlling => "控制中",
+                        }
+                    };
+                    let title = format!(
+                        "oneTable 远程桌面 · {} [{}] · {} {}x{} · {} FPS · {} ms（F11 全屏）",
+                        host_name,
+                        mode_str,
+                        callbacks.params.codec.label(),
+                        callbacks.params.width,
+                        callbacks.params.height,
+                        fps,
+                        rtt_ms,
+                    );
+                    let tw = to_wide(&title);
+                    let _ = SetWindowTextW(hwnd, PCWSTR(tw.as_ptr()));
+                }
+
                 if !got_work {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
 
@@ -1198,11 +1372,11 @@ mod win_view {
     unsafe fn toggle_borderless_fullscreen(
         hwnd: HWND,
         is_fullscreen: &mut bool,
-        saved: &mut WINDOWPLACEMENT,
+        saved_rect: &mut RECT,
     ) {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         if !*is_fullscreen {
-            let _ = GetWindowPlacement(hwnd, saved);
+            let _ = GetWindowRect(hwnd, saved_rect);
             let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1222,15 +1396,16 @@ mod win_view {
                 *is_fullscreen = true;
             }
         } else {
+            let rw = (saved_rect.right - saved_rect.left).max(640);
+            let rh = (saved_rect.bottom - saved_rect.top).max(360);
             SetWindowLongPtrW(hwnd, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW.0) as isize);
-            let _ = SetWindowPlacement(hwnd, saved);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOP,
-                0,
-                0,
-                0,
-                0,
+                saved_rect.left,
+                saved_rect.top,
+                rw,
+                rh,
                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
             *is_fullscreen = false;

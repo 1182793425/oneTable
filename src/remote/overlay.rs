@@ -174,7 +174,9 @@ mod win_ov {
             std::ptr::write_bytes(self.bits, 0, len);
         }
 
-        /// Draws a smooth anti-aliased capsule segment into the premultiplied BGRA DIB.
+        /// Draws a laser-pointer / neon-glow fading segment into the premultiplied BGRA DIB:
+        /// soft colored outer bloom halo + crisp colored body + bright white-hot inner core
+        /// so temporary annotations read clearly on both dark and light screens.
         unsafe fn draw_segment(
             &mut self,
             x0: f32,
@@ -187,11 +189,12 @@ mod win_ov {
         ) {
             let w = self.w;
             let h = self.h;
-            let r = radius.clamp(1.2, 16.0);
-            let min_x = (x0.min(x1) - r - 1.5).floor().max(0.0) as i32;
-            let max_x = (x0.max(x1) + r + 1.5).ceil().min((w - 1) as f32) as i32;
-            let min_y = (y0.min(y1) - r - 1.5).floor().max(0.0) as i32;
-            let max_y = (y0.max(y1) + r + 1.5).ceil().min((h - 1) as f32) as i32;
+            let r = radius.clamp(1.0, 20.0);
+            let outer_r = (r * 2.2).max(r + 2.5);
+            let min_x = (x0.min(x1) - outer_r - 1.5).floor().max(0.0) as i32;
+            let max_x = (x0.max(x1) + outer_r + 1.5).ceil().min((w - 1) as f32) as i32;
+            let min_y = (y0.min(y1) - outer_r - 1.5).floor().max(0.0) as i32;
+            let max_y = (y0.max(y1) + outer_r + 1.5).ceil().min((h - 1) as f32) as i32;
 
             let dx = x1 - x0;
             let dy = y1 - y0;
@@ -211,18 +214,39 @@ mod win_ov {
                     let cx = x0 + t * dx;
                     let cy = y0 + t * dy;
                     let dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-                    let cov = (r + 0.8 - dist).clamp(0.0, 1.0);
-                    let src_a = (cov * alpha).clamp(0.0, 1.0);
+                    if dist > outer_r {
+                        continue;
+                    }
+
+                    // 3-layer laser glow profile: white-hot core -> vivid color -> soft outer halo
+                    let (src_a, r_col, g_col, b_col) = if dist <= r * 0.45 {
+                        // Luminous white-tinted core
+                        let mix = 0.72f32;
+                        (
+                            alpha,
+                            color[0] as f32 * (1.0 - mix) + 255.0 * mix,
+                            color[1] as f32 * (1.0 - mix) + 255.0 * mix,
+                            color[2] as f32 * (1.0 - mix) + 255.0 * mix,
+                        )
+                    } else if dist <= r {
+                        // Vivid colored stroke body
+                        (alpha * 0.92, color[0] as f32, color[1] as f32, color[2] as f32)
+                    } else {
+                        // Soft neon bloom falloff
+                        let halo_t = (1.0 - (dist - r) / (outer_r - r)).clamp(0.0, 1.0);
+                        let halo_a = halo_t * halo_t * 0.48 * alpha;
+                        (halo_a, color[0] as f32, color[1] as f32, color[2] as f32)
+                    };
+
                     if src_a <= 0.004 {
                         continue;
                     }
 
                     let idx = ((py * w + px) * 4) as usize;
-                    // Premultiplied BGRA source-over blending
                     let inv = 1.0 - src_a;
-                    let sb = (color[2] as f32) * src_a;
-                    let sg = (color[1] as f32) * src_a;
-                    let sr = (color[0] as f32) * src_a;
+                    let sb = b_col * src_a;
+                    let sg = g_col * src_a;
+                    let sr = r_col * src_a;
                     let sa = 255.0 * src_a;
 
                     slice[idx] = (sb + slice[idx] as f32 * inv).min(255.0) as u8;

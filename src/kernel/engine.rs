@@ -178,13 +178,24 @@ pub enum KernelEvent {
     PeerTimedOut(String),
 }
 
+pub type FastDataSink = Arc<dyn Fn(&str, &[u8]) -> bool + Send + Sync>;
+
 pub struct KernelHandle {
     pub rt_cmd_tx: UnboundedSender<KernelCmd>,
     pub bulk_cmd_tx: UnboundedSender<KernelCmd>,
     pub evt_rx: UnboundedReceiver<KernelEvent>,
+    fast_sink: Arc<std::sync::RwLock<Option<FastDataSink>>>,
 }
 
 impl KernelHandle {
+    /// Registers a zero-GUI-thread fast-path consumer for high-rate packets (e.g. remote video/input).
+    /// Returning `true` consumes the packet directly on the tokio thread without waking egui.
+    pub fn set_fast_data_sink(&self, sink: Option<FastDataSink>) {
+        if let Ok(mut g) = self.fast_sink.write() {
+            *g = sink;
+        }
+    }
+
     /// Send a control/management command on the high-priority queue.
     pub fn cmd(&self, cmd: KernelCmd) {
         let _ = self.rt_cmd_tx.send(cmd);
@@ -533,8 +544,25 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
     let (rt_cmd_tx, mut rt_cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
     let (bulk_cmd_tx, mut bulk_cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<KernelEvent>();
+    let fast_sink: Arc<std::sync::RwLock<Option<FastDataSink>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let fast_sink_bg = Arc::clone(&fast_sink);
 
     let emit = move |ev: KernelEvent| {
+        if let KernelEvent::DataReceived {
+            ref from_peer_id,
+            ref payload,
+            ..
+        } = ev
+        {
+            if let Ok(guard) = fast_sink_bg.read() {
+                if let Some(ref sink) = *guard {
+                    if sink(from_peer_id, payload) {
+                        return;
+                    }
+                }
+            }
+        }
         let _ = evt_tx.send(ev);
         egui_ctx.request_repaint();
     };
@@ -1080,6 +1108,7 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
         rt_cmd_tx,
         bulk_cmd_tx,
         evt_rx,
+        fast_sink,
     }
 }
 

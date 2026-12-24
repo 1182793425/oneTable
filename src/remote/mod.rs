@@ -37,9 +37,9 @@ use crate::{
 };
 
 use self::{
-    fec::{adaptive_fec_params, packetize_frame_with_fec, RecvAction, VideoFecReceiver},
+    fec::{adaptive_fec_params, packetize_frame_with_fec},
     overlay::{spawn_host_overlay, OverlayHandle, StrokeSeg},
-    proto::{encode_ctrl, RemoteControlMsg, RemoteInputEvent, StreamParams},
+    proto::{decode_ctrl, encode_ctrl, RemoteControlMsg, RemoteInputEvent, StreamParams},
     viewer::{spawn_viewer_window, ViewerCmd, ViewerHandle, ViewerUiAction},
 };
 
@@ -252,6 +252,60 @@ impl RemoteHostSession {
 
     pub fn update_loss_pct(&self, loss_pct: f32) {
         let _ = self.ctrl_tx.send(HostCtrl::UpdateLossPct(loss_pct));
+    }
+
+    /// Returns a lock-free fast-path dispatcher invoked directly on the tokio UDP thread
+    /// so input events, strokes, heartbeats, and IDR requests never wait for egui frames!
+    pub fn fast_ctrl_dispatcher(&self) -> Arc<dyn Fn(&str, &[u8]) -> bool + Send + Sync> {
+        let tx = self.ctrl_tx.clone();
+        Arc::new(move |peer_id: &str, payload: &[u8]| {
+            let Some(msg) = decode_ctrl(payload) else {
+                return false;
+            };
+            match msg {
+                RemoteControlMsg::Input(ev) => {
+                    let _ = tx.send(HostCtrl::Input {
+                        peer_id: peer_id.to_string(),
+                        ev,
+                    });
+                    true
+                }
+                RemoteControlMsg::DrawStroke {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    color,
+                    width,
+                    ttl_ms,
+                } => {
+                    let _ = tx.send(HostCtrl::DrawStroke {
+                        from_peer_id: peer_id.to_string(),
+                        seg: StrokeSeg {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            color,
+                            width,
+                            ttl_ms,
+                        },
+                    });
+                    true
+                }
+                RemoteControlMsg::ViewerHeartbeat => {
+                    let _ = tx.send(HostCtrl::ViewerHeartbeat {
+                        peer_id: peer_id.to_string(),
+                    });
+                    true
+                }
+                RemoteControlMsg::RequestIdr { .. } => {
+                    let _ = tx.send(HostCtrl::ForceIdr);
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 
     pub fn stop(&self) {
@@ -648,8 +702,8 @@ fn run_host_loop(
     host_overlay.close();
 }
 
-/// Runs on the viewer/controller PC: views shared desktop, draws fading annotations,
-/// and optionally requests/releases exclusive control permission.
+/// Runs on the viewer/controller PC: receives `OTRV` shards directly on the viewer thread
+/// (bypassing egui completely), draws fading laser annotations, and requests/releases control.
 pub struct RemoteViewerSession {
     pub host_peer_id: String,
     pub host_name: String,
@@ -659,12 +713,8 @@ pub struct RemoteViewerSession {
     rt_cmd_tx: UnboundedSender<KernelCmd>,
     viewer: ViewerHandle,
     ui_rx: Receiver<ViewerUiAction>,
-    fec_rx: VideoFecReceiver,
     closed_flag: Arc<AtomicBool>,
-    fps_counter: u32,
-    last_stat_at: Instant,
     last_hb_at: Instant,
-    pub current_fps: u32,
     pub rtt_ms: Arc<AtomicU32>,
 }
 
@@ -682,10 +732,11 @@ impl RemoteViewerSession {
         let input_peer = host_peer_id.clone();
         let stroke_tx = rt_cmd_tx.clone();
         let stroke_peer = host_peer_id.clone();
+        let idr_tx = rt_cmd_tx.clone();
+        let idr_peer = host_peer_id.clone();
 
-        let title = format!("oneTable 远程桌面 · {host_name}（只读查看 · F11 全屏）");
         let (viewer, ui_rx) = spawn_viewer_window(
-            title,
+            host_name.clone(),
             params.clone(),
             move |ev: RemoteInputEvent| {
                 if let Some(payload) = encode_ctrl(&RemoteControlMsg::Input(ev)) {
@@ -708,6 +759,17 @@ impl RemoteViewerSession {
                 }) {
                     let _ = stroke_tx.send(KernelCmd::SendData {
                         dst_peer_id: stroke_peer.clone(),
+                        class: TrafficClass::Realtime,
+                        payload,
+                    });
+                }
+            },
+            move |reason: &'static str| {
+                if let Some(payload) = encode_ctrl(&RemoteControlMsg::RequestIdr {
+                    reason: reason.to_string(),
+                }) {
+                    let _ = idr_tx.send(KernelCmd::SendData {
+                        dst_peer_id: idr_peer.clone(),
                         class: TrafficClass::Realtime,
                         payload,
                     });
@@ -737,14 +799,69 @@ impl RemoteViewerSession {
             rt_cmd_tx,
             viewer,
             ui_rx,
-            fec_rx: VideoFecReceiver::new(),
             closed_flag,
-            fps_counter: 0,
-            last_stat_at: Instant::now(),
             last_hb_at: Instant::now(),
-            current_fps: 0,
             rtt_ms: Arc::new(AtomicU32::new(20)),
         }
+    }
+
+    /// Returns a lock-free fast-path dispatcher invoked directly on the tokio UDP thread
+    /// so `OTRV` video shards and `DrawStroke`/`CursorShape` bypass egui completely!
+    pub fn fast_video_dispatcher(&self) -> Arc<dyn Fn(&str, &[u8]) -> bool + Send + Sync> {
+        let target_host = self.host_peer_id.clone();
+        let v_tx = self.viewer.cmd_tx.clone();
+        Arc::new(move |from_peer: &str, payload: &[u8]| {
+            if from_peer != target_host {
+                return false;
+            }
+            if payload.len() > 4 && &payload[0..4] == self::proto::REMOTE_VIDEO_MAGIC {
+                let _ = v_tx.send(ViewerCmd::RawVideoShard(payload.to_vec()));
+                return true;
+            }
+            if let Some(msg) = decode_ctrl(payload) {
+                match msg {
+                    RemoteControlMsg::DrawStroke {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        color,
+                        width,
+                        ttl_ms,
+                    } => {
+                        let _ = v_tx.send(ViewerCmd::AddStroke(StrokeSeg {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            color,
+                            width,
+                            ttl_ms,
+                        }));
+                        return true;
+                    }
+                    RemoteControlMsg::CursorShape {
+                        width,
+                        height,
+                        hot_x,
+                        hot_y,
+                        bgra,
+                        ..
+                    } => {
+                        let _ = v_tx.send(ViewerCmd::CursorShape {
+                            width,
+                            height,
+                            hot_x,
+                            hot_y,
+                            bgra,
+                        });
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -787,7 +904,7 @@ impl RemoteViewerSession {
 
     pub fn update_params(&mut self, params: StreamParams) {
         self.params = params.clone();
-        self.fec_rx.reset_for_idr();
+        self.viewer.send(ViewerCmd::ResetFec);
         if let Some(payload) = encode_ctrl(&RemoteControlMsg::UpdateParams { params }) {
             let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
                 dst_peer_id: self.host_peer_id.clone(),
@@ -802,14 +919,14 @@ impl RemoteViewerSession {
         match msg {
             RemoteControlMsg::StreamStarted { params } => {
                 self.params = params;
-                self.fec_rx.reset_for_idr();
+                self.viewer.send(ViewerCmd::ResetFec);
                 (true, None)
             }
             RemoteControlMsg::ControlGranted => {
                 self.control_state = ViewerControlState::Controlling;
                 self.viewer
                     .send(ViewerCmd::SetControlState(ViewerControlState::Controlling));
-                (true, Some("已获得远程控制权限".to_string()))
+                (true, Some("已获得远程控制权限（已自动关闭并禁用画笔）".to_string()))
             }
             RemoteControlMsg::ControlDenied { reason } => {
                 self.control_state = ViewerControlState::ViewOnly;
@@ -823,43 +940,6 @@ impl RemoteViewerSession {
                     .send(ViewerCmd::SetControlState(ViewerControlState::ViewOnly));
                 (true, Some(reason))
             }
-            RemoteControlMsg::DrawStroke {
-                x0,
-                y0,
-                x1,
-                y1,
-                color,
-                width,
-                ttl_ms,
-            } => {
-                self.viewer.send(ViewerCmd::AddStroke(StrokeSeg {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    color,
-                    width,
-                    ttl_ms,
-                }));
-                (true, None)
-            }
-            RemoteControlMsg::CursorShape {
-                width,
-                height,
-                hot_x,
-                hot_y,
-                bgra,
-                ..
-            } => {
-                self.viewer.send(ViewerCmd::CursorShape {
-                    width,
-                    height,
-                    hot_x,
-                    hot_y,
-                    bgra,
-                });
-                (true, None)
-            }
             RemoteControlMsg::HostStopped => {
                 self.viewer.send(ViewerCmd::Close);
                 (false, Some("对方已停止桌面共享".to_string()))
@@ -869,9 +949,7 @@ impl RemoteViewerSession {
     }
 
     pub fn handle_video_shard(&mut self, packet: &[u8]) {
-        let rtt = self.rtt_ms.load(Ordering::Relaxed);
-        let actions = self.fec_rx.push_packet(packet, rtt);
-        self.process_fec_actions(actions);
+        self.viewer.send(ViewerCmd::RawVideoShard(packet.to_vec()));
     }
 
     pub fn poll_tick(&mut self, rtt_ms: u32) {
@@ -889,6 +967,7 @@ impl RemoteViewerSession {
         }
 
         self.rtt_ms.store(rtt_ms, Ordering::Relaxed);
+        self.viewer.send(ViewerCmd::SetRttMs(rtt_ms));
         if self.last_hb_at.elapsed() >= VIEWER_HB_INTERVAL {
             self.last_hb_at = Instant::now();
             if let Some(payload) = encode_ctrl(&RemoteControlMsg::ViewerHeartbeat) {
@@ -897,57 +976,6 @@ impl RemoteViewerSession {
                     class: TrafficClass::Realtime,
                     payload,
                 });
-            }
-        }
-        if let Some(act) = self.fec_rx.poll_timeout(rtt_ms) {
-            self.process_fec_actions(vec![act]);
-        }
-        if self.last_stat_at.elapsed() >= Duration::from_secs(1) {
-            self.current_fps = self.fps_counter;
-            self.fps_counter = 0;
-            self.last_stat_at = Instant::now();
-            let mode_str = match self.control_state {
-                ViewerControlState::ViewOnly => "只读查看",
-                ViewerControlState::Requesting => "请求控制中…",
-                ViewerControlState::Controlling => "控制中",
-            };
-            let title = format!(
-                "oneTable 远程桌面 · {} [{}] · {} {}x{} · {} FPS · {} ms（F11 全屏）",
-                self.host_name,
-                mode_str,
-                self.params.codec.label(),
-                self.params.width,
-                self.params.height,
-                self.current_fps,
-                rtt_ms,
-            );
-            self.viewer.send(ViewerCmd::UpdateTitle(title));
-        }
-    }
-
-    fn process_fec_actions(&mut self, actions: Vec<RecvAction>) {
-        for act in actions {
-            match act {
-                RecvAction::FrameReady(frame) => {
-                    self.fps_counter += 1;
-                    self.viewer.send(ViewerCmd::VideoFrame {
-                        codec: frame.codec,
-                        data: frame.data,
-                        width: self.params.width,
-                        height: self.params.height,
-                    });
-                }
-                RecvAction::NeedIdr(reason) => {
-                    if let Some(payload) = encode_ctrl(&RemoteControlMsg::RequestIdr {
-                        reason: reason.to_string(),
-                    }) {
-                        let _ = self.rt_cmd_tx.send(KernelCmd::SendData {
-                            dst_peer_id: self.host_peer_id.clone(),
-                            class: TrafficClass::Realtime,
-                            payload,
-                        });
-                    }
-                }
             }
         }
     }

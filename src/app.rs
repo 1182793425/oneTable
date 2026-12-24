@@ -39,8 +39,9 @@ const BTN_JOIN_W: f32 = 54.0;
 const LABEL_W: f32 = 46.0;
 const HOME_SIZE: [f32; 2] = [380.0, 290.0];
 const SETTINGS_SIZE: [f32; 2] = [380.0, 420.0];
-const ROOM_SIZE: [f32; 2] = [560.0, 560.0];
+const ROOM_SIZE: [f32; 2] = [600.0, 560.0];
 const COL_VIP_W: f32 = 76.0;
+const COL_REMOTE_W: f32 = 52.0;
 const COL_VLAN_W: f32 = 48.0;
 const COL_NAT_W: f32 = 104.0;
 const COL_LINK_W: f32 = 88.0;
@@ -276,6 +277,34 @@ impl OneTableApp {
         ctx.request_repaint();
     }
 
+    fn sync_kernel_fast_sink(&self) {
+        let Some(p2p) = &self.p2p else {
+            return;
+        };
+        let host_fn = self.remote_host.as_ref().map(|h| h.fast_ctrl_dispatcher());
+        let viewer_fn = self
+            .remote_viewer
+            .as_ref()
+            .map(|v| v.fast_video_dispatcher());
+        if host_fn.is_none() && viewer_fn.is_none() {
+            p2p.set_fast_data_sink(None);
+            return;
+        }
+        p2p.set_fast_data_sink(Some(Arc::new(move |peer_id: &str, payload: &[u8]| {
+            if let Some(ref vf) = viewer_fn {
+                if vf(peer_id, payload) {
+                    return true;
+                }
+            }
+            if let Some(ref hf) = host_fn {
+                if hf(peer_id, payload) {
+                    return true;
+                }
+            }
+            false
+        })));
+    }
+
     fn stop_remote_all(&mut self) {
         if let Some(h) = self.remote_host.take() {
             h.stop();
@@ -284,6 +313,7 @@ impl OneTableApp {
             v.stop();
         }
         if let Some(p2p) = &self.p2p {
+            p2p.set_fast_data_sink(None);
             p2p.cmd(KernelCmd::SetRemoteSharing(false));
         }
     }
@@ -294,6 +324,7 @@ impl OneTableApp {
             if let Some(p2p) = &self.p2p {
                 p2p.cmd(KernelCmd::SetRemoteSharing(false));
             }
+            self.sync_kernel_fast_sink();
             self.set_status("已停止桌面共享", false);
             return;
         }
@@ -308,6 +339,7 @@ impl OneTableApp {
         );
         self.remote_host = Some(host);
         p2p.cmd(KernelCmd::SetRemoteSharing(true));
+        self.sync_kernel_fast_sink();
         self.set_status("已开启桌面共享（等待成员点击查看）", false);
     }
 
@@ -346,6 +378,7 @@ impl OneTableApp {
             p2p.rt_cmd_tx.clone(),
         );
         self.remote_viewer = Some(viewer);
+        self.sync_kernel_fast_sink();
         self.set_status(format!("正在查看 {peer_name} 的远程桌面…"), false);
     }
 
@@ -385,6 +418,7 @@ impl OneTableApp {
             if let Some(v) = self.remote_viewer.take() {
                 v.stop();
             }
+            self.sync_kernel_fast_sink();
             self.set_status("已关闭远程桌面", false);
         }
 
@@ -2784,6 +2818,14 @@ impl OneTableApp {
                                                 ),
                                             );
                                             ui.add_sized(
+                                                [COL_REMOTE_W, 16.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new("桌面")
+                                                        .size(11.0)
+                                                        .color(muted),
+                                                ),
+                                            );
+                                            ui.add_sized(
                                                 [COL_VIP_W, 16.0],
                                                 egui::Label::new(
                                                     egui::RichText::new("虚拟 IP")
@@ -2956,44 +2998,6 @@ impl OneTableApp {
                                                         )),
                                                     );
                                                 }
-                                                let peer_sharing = if *is_me {
-                                                    self.remote_host.is_some()
-                                                } else {
-                                                    pstat
-                                                        .map(|s| s.remote_sharing)
-                                                        .unwrap_or(false)
-                                                };
-                                                if peer_sharing {
-                                                    if *is_me {
-                                                        ui.label(
-                                                            egui::RichText::new("[共享中]")
-                                                                .size(11.0)
-                                                                .color(egui::Color32::from_rgb(
-                                                                    22, 163, 74,
-                                                                )),
-                                                        );
-                                                    } else if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                egui::RichText::new("桌面")
-                                                                    .size(10.5)
-                                                                    .color(
-                                                                        egui::Color32::from_rgb(
-                                                                            22, 163, 74,
-                                                                        ),
-                                                                    ),
-                                                            )
-                                                            .small(),
-                                                        )
-                                                        .on_hover_text("点击查看对方远程桌面")
-                                                        .clicked()
-                                                    {
-                                                        watch_peer = Some((
-                                                            pid.clone(),
-                                                            peer.identity.display_name.clone(),
-                                                        ));
-                                                    }
-                                                }
 
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
@@ -3067,6 +3071,62 @@ impl OneTableApp {
                                                                     .color(vlan_color),
                                                             ),
                                                         );
+                                                        let peer_sharing = if *is_me {
+                                                            self.remote_host.is_some()
+                                                        } else {
+                                                            pstat
+                                                                .map(|s| s.remote_sharing)
+                                                                .unwrap_or(false)
+                                                        };
+                                                        if peer_sharing && !*is_me {
+                                                            if ui
+                                                                .add_sized(
+                                                                    [COL_REMOTE_W, 20.0],
+                                                                    egui::Button::new(
+                                                                        egui::RichText::new("查看")
+                                                                            .size(11.0)
+                                                                            .color(
+                                                                                egui::Color32::from_rgb(
+                                                                                    22, 163, 74,
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .small(),
+                                                                )
+                                                                .on_hover_text("点击查看对方远程桌面")
+                                                                .clicked()
+                                                            {
+                                                                watch_peer = Some((
+                                                                    pid.clone(),
+                                                                    peer.identity
+                                                                        .display_name
+                                                                        .clone(),
+                                                                ));
+                                                            }
+                                                        } else {
+                                                            ui.add_sized(
+                                                                [COL_REMOTE_W, 20.0],
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        if peer_sharing {
+                                                                            "共享中"
+                                                                        } else {
+                                                                            "—"
+                                                                        },
+                                                                    )
+                                                                    .size(11.0)
+                                                                    .color(if peer_sharing {
+                                                                        egui::Color32::from_rgb(
+                                                                            22, 163, 74,
+                                                                        )
+                                                                    } else {
+                                                                        egui::Color32::from_rgb(
+                                                                            161, 161, 170,
+                                                                        )
+                                                                    }),
+                                                                ),
+                                                            );
+                                                        }
                                                         ui.add_sized(
                                                             [COL_VIP_W, 20.0],
                                                             egui::Label::new(

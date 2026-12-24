@@ -374,17 +374,15 @@ mod win_enc {
                 let _ = sample.SetSampleDuration(dur_100ns);
                 self.frame_count += 1;
 
-                // Step 3: Feed async or sync MFT and drain available output packets.
+                // Step 3: Feed async or sync MFT and wait for same-frame output (zero extra frame delay).
                 let mut packets = Vec::new();
                 if let Some(ev_gen) = self.event_gen.clone() {
                     let mut input_fed = false;
+                    let wait_flag = windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0);
                     for _ in 0..8 {
-                        let flags = if input_fed {
-                            MF_EVENT_FLAG_NO_WAIT
-                        } else {
-                            windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
-                        };
-                        let ev = match ev_gen.GetEvent(flags) {
+                        // Block briefly for NeedInput, then block for HaveOutput so this frame
+                        // is emitted immediately (~1-3ms GPU encode time) instead of next tick.
+                        let ev = match ev_gen.GetEvent(wait_flag) {
                             Ok(e) => e,
                             Err(_) => break,
                         };
@@ -399,6 +397,16 @@ mod win_enc {
                                 packets.push(pkt);
                             }
                             if input_fed {
+                                // Drain any immediately queued extra outputs without blocking.
+                                while let Ok(extra_ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                                    if extra_ev.GetType().unwrap_or(0) == METransformHaveOutput.0 as u32 {
+                                        if let Some(pkt) = self.drain_one_output()? {
+                                            packets.push(pkt);
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
                                 break;
                             }
                         }
