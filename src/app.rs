@@ -187,11 +187,10 @@ impl OneTableApp {
         let wake_requested = Arc::new(AtomicBool::new(false));
         let wake_flag = Arc::clone(&wake_requested);
         let wake_ctx = cc.egui_ctx.clone();
+        let wake_tray = tray.clone();
         instance_guard.spawn_wake_listener(move || {
             wake_flag.store(true, Ordering::SeqCst);
-            wake_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            wake_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            wake_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            wake_tray.restore_main_window();
             wake_ctx.request_repaint();
         });
 
@@ -251,6 +250,7 @@ impl OneTableApp {
 
     fn show_main_window(&mut self, ctx: &egui::Context) {
         self.window_hidden = false;
+        self.tray.restore_main_window();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3190,13 +3190,20 @@ fn now_hms() -> String {
 
 impl eframe::App for OneTableApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tray.capture_main_window();
         self.window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
         self.poll_tray_and_wake(ctx);
 
-        // Intercept window close (top-right X): hide to system tray instead of exiting.
+        // If tray "退出 oneTable" was clicked, allow close & run clean teardown immediately.
+        if self.tray.is_exit_requested() && !self.allow_exit {
+            self.request_real_exit(ctx);
+            return;
+        }
+
+        // Intercept window close (top-right X): hide to system tray via Win32 ShowWindow(SW_HIDE).
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.tray.hide_main_window();
             self.window_hidden = true;
             if !self.hid_to_tray_notified {
                 self.hid_to_tray_notified = true;

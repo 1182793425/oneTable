@@ -1,10 +1,14 @@
 //! Native Windows system tray icon, right-click menu, and Shell_NotifyIconW notification bridge.
 //!
-//! Runs on its own dedicated Win32 message-loop thread so tray clicks, context menus,
-//! and native Windows 10/11 notifications stay 100% responsive even while the main
-//! `eframe` window is hidden in the system tray.
+//! Uses direct Win32 `ShowWindow` / `SetForegroundWindow` / `PostMessageW(WM_CLOSE)` on the
+//! main `eframe` window `HWND` so restoring from tray and exiting from the tray context menu
+//! work instantaneously even while the main window is hidden.
 
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc::{self, Receiver},
+    Arc,
+};
 
 use eframe::egui;
 
@@ -14,7 +18,7 @@ pub enum TrayEvent {
     Exit,
 }
 
-/// Generates a crisp 32x32 RGBA icon (blue rounded square with a clean white table/grid glyph)
+/// Generates a crisp 32x32 RGBA icon (blue rounded square with a clean white table glyph)
 /// shared by both the window/taskbar icon and the system tray icon.
 pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
     let w = 32u32;
@@ -24,7 +28,6 @@ pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
     for y in 0..h {
         for x in 0..w {
             let idx = ((y * w + x) * 4) as usize;
-            // Rounded square background (radius 6px)
             let dx = if x < 6 {
                 6.0 - x as f32
             } else if x >= w - 6 {
@@ -41,13 +44,10 @@ pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
             };
             let dist = (dx * dx + dy * dy).sqrt();
             if dist > 6.5 {
-                continue; // transparent corner
+                continue;
             }
 
-            // Clean blue background (#2563EB)
             let (mut r, mut g, mut b) = (37u8, 99u8, 235u8);
-
-            // Stylized white "table" glyph: tabletop bar + two legs
             let is_top_bar = (6..26).contains(&x) && (9..13).contains(&y);
             let is_left_leg = (9..13).contains(&x) && (13..24).contains(&y);
             let is_right_leg = (19..23).contains(&x) && (13..24).contains(&y);
@@ -69,21 +69,62 @@ pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
 #[derive(Clone)]
 pub struct TrayHandle {
     #[cfg(windows)]
-    hwnd: usize,
+    tray_hwnd: usize,
+    #[cfg(windows)]
+    main_hwnd: Arc<AtomicUsize>,
+    exit_requested: Arc<AtomicBool>,
 }
 
 impl TrayHandle {
+    /// Captures and stores the main `oneTable` Win32 window handle if not already captured.
+    pub fn capture_main_window(&self) {
+        #[cfg(windows)]
+        {
+            if self.main_hwnd.load(Ordering::Relaxed) == 0 {
+                let h = win_impl::find_own_main_window();
+                if h != 0 {
+                    self.main_hwnd.store(h, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    pub fn hide_main_window(&self) {
+        #[cfg(windows)]
+        {
+            self.capture_main_window();
+            let h = self.main_hwnd.load(Ordering::SeqCst);
+            if h != 0 {
+                win_impl::hide_window(h);
+            }
+        }
+    }
+
+    pub fn restore_main_window(&self) {
+        #[cfg(windows)]
+        {
+            let h = self.main_hwnd.load(Ordering::SeqCst);
+            if h != 0 {
+                win_impl::restore_window(h);
+            }
+        }
+    }
+
+    pub fn is_exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::SeqCst)
+    }
+
     pub fn show_notification(&self, title: &str, body: &str) {
         #[cfg(windows)]
         {
-            if self.hwnd == 0 {
+            if self.tray_hwnd == 0 {
                 return;
             }
             let payload = Box::new((title.to_string(), body.to_string()));
             let ptr = Box::into_raw(payload) as isize;
             unsafe {
                 let ok = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    self.hwnd as _,
+                    self.tray_hwnd as _,
                     win_impl::WM_APP_NOTIFY,
                     0,
                     ptr,
@@ -102,12 +143,12 @@ impl TrayHandle {
     pub fn shutdown(&self) {
         #[cfg(windows)]
         {
-            if self.hwnd == 0 {
+            if self.tray_hwnd == 0 {
                 return;
             }
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    self.hwnd as _,
+                    self.tray_hwnd as _,
                     win_impl::WM_APP_QUIT,
                     0,
                     0,
@@ -119,21 +160,32 @@ impl TrayHandle {
 
 pub fn spawn_tray(ctx: egui::Context) -> (TrayHandle, Receiver<TrayEvent>) {
     let (evt_tx, evt_rx) = mpsc::channel();
+    let exit_requested = Arc::new(AtomicBool::new(false));
 
     #[cfg(not(windows))]
     {
         let _ = (ctx, evt_tx);
-        return (TrayHandle {}, evt_rx);
+        return (TrayHandle { exit_requested }, evt_rx);
     }
 
     #[cfg(windows)]
     {
+        let main_hwnd = Arc::new(AtomicUsize::new(0));
+        let main_hwnd_bg = Arc::clone(&main_hwnd);
+        let exit_bg = Arc::clone(&exit_requested);
         let (ready_tx, ready_rx) = mpsc::channel::<usize>();
         std::thread::spawn(move || {
-            win_impl::run_tray_thread(ctx, evt_tx, ready_tx);
+            win_impl::run_tray_thread(ctx, evt_tx, main_hwnd_bg, exit_bg, ready_tx);
         });
-        let hwnd = ready_rx.recv().unwrap_or(0);
-        (TrayHandle { hwnd }, evt_rx)
+        let tray_hwnd = ready_rx.recv().unwrap_or(0);
+        (
+            TrayHandle {
+                tray_hwnd,
+                main_hwnd,
+                exit_requested,
+            },
+            evt_rx,
+        )
     }
 }
 
@@ -142,14 +194,18 @@ mod win_impl {
     use std::{
         mem::{size_of, zeroed},
         ptr::null,
-        sync::mpsc::Sender,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc::Sender,
+            Arc,
+        },
     };
 
     use eframe::egui;
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::{CreateBitmap, DeleteObject},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
         UI::{
             Shell::{
                 Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
@@ -157,11 +213,13 @@ mod win_impl {
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-                DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-                GetMessageW, GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW,
-                SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
-                GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-                TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
+                DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
+                GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
+                GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW,
+                SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu,
+                TranslateMessage, GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG,
+                SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+                TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
                 WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
             },
         },
@@ -174,12 +232,14 @@ mod win_impl {
     pub const WM_APP_QUIT: u32 = WM_APP + 3;
 
     const TRAY_UID: u32 = 1;
-    const MENU_SHOW: usize = 1001;
-    const MENU_EXIT: usize = 1002;
+    const MENU_SHOW: u32 = 1001;
+    const MENU_EXIT: u32 = 1002;
 
     struct TrayState {
         ctx: egui::Context,
         tx: Sender<TrayEvent>,
+        main_hwnd: Arc<AtomicUsize>,
+        exit_requested: Arc<AtomicBool>,
         hicon: HICON,
     }
 
@@ -195,9 +255,56 @@ mod win_impl {
         }
     }
 
+    struct EnumSearch {
+        pid: u32,
+        found: usize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = &mut *(lparam as *mut EnumSearch);
+        let mut wpid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+        if wpid == search.pid {
+            let mut title = [0u16; 64];
+            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            if len > 0 {
+                let s = String::from_utf16_lossy(&title[..len as usize]);
+                if s == "oneTable" {
+                    search.found = hwnd as usize;
+                    return 0; // stop enumeration
+                }
+            }
+        }
+        1
+    }
+
+    pub fn find_own_main_window() -> usize {
+        unsafe {
+            let mut search = EnumSearch {
+                pid: GetCurrentProcessId(),
+                found: 0,
+            };
+            EnumWindows(Some(enum_proc), &mut search as *mut EnumSearch as LPARAM);
+            search.found
+        }
+    }
+
+    pub fn hide_window(hwnd: usize) {
+        unsafe {
+            ShowWindow(hwnd as HWND, SW_HIDE);
+        }
+    }
+
+    pub fn restore_window(hwnd: usize) {
+        unsafe {
+            ShowWindow(hwnd as HWND, SW_SHOW);
+            ShowWindow(hwnd as HWND, SW_RESTORE);
+            SetForegroundWindow(hwnd as HWND);
+        }
+    }
+
     unsafe fn create_tray_hicon() -> HICON {
         let (rgba, w, h) = app_icon_rgba();
-        // Convert RGBA -> BGRA for Windows GDI 32bpp bitmap
         let mut bgra = Vec::with_capacity(rgba.len());
         for chunk in rgba.chunks_exact(4) {
             bgra.push(chunk[2]);
@@ -225,34 +332,17 @@ mod win_impl {
         icon
     }
 
-    unsafe fn show_context_menu(hwnd: HWND) {
-        let menu = CreatePopupMenu();
-        if menu == 0 {
-            return;
-        }
-        let show_txt = to_wide("显示主窗口");
-        let exit_txt = to_wide("退出 oneTable");
-        AppendMenuW(menu, MF_STRING, MENU_SHOW, show_txt.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_txt.as_ptr());
-
-        let mut pt: POINT = zeroed();
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-        TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            null(),
-        );
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(menu);
-    }
-
     unsafe fn trigger_show(state: &TrayState) {
+        let mut h = state.main_hwnd.load(Ordering::SeqCst);
+        if h == 0 {
+            h = find_own_main_window();
+            if h != 0 {
+                state.main_hwnd.store(h, Ordering::SeqCst);
+            }
+        }
+        if h != 0 {
+            restore_window(h);
+        }
         let _ = state.tx.send(TrayEvent::ShowWindow);
         state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         state
@@ -263,10 +353,53 @@ mod win_impl {
     }
 
     unsafe fn trigger_exit(state: &TrayState) {
+        state.exit_requested.store(true, Ordering::SeqCst);
         let _ = state.tx.send(TrayEvent::Exit);
-        // Ensure the hidden viewport wakes up immediately so `OneTableApp::update` processes Exit.
-        state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        let mut h = state.main_hwnd.load(Ordering::SeqCst);
+        if h == 0 {
+            h = find_own_main_window();
+            if h != 0 {
+                state.main_hwnd.store(h, Ordering::SeqCst);
+            }
+        }
+        if h != 0 {
+            // Directly post WM_CLOSE to the main winit HWND so it wakes immediately even if hidden.
+            PostMessageW(h as HWND, WM_CLOSE, 0, 0);
+        }
         state.ctx.request_repaint();
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND, state: &TrayState) {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
+        }
+        let show_txt = to_wide("显示主窗口");
+        let exit_txt = to_wide("退出 oneTable");
+        AppendMenuW(menu, MF_STRING, MENU_SHOW as usize, show_txt.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, exit_txt.as_ptr());
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        ) as u32;
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+
+        if cmd == MENU_SHOW {
+            trigger_show(state);
+        } else if cmd == MENU_EXIT {
+            trigger_exit(state);
+        }
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -287,21 +420,9 @@ mod win_impl {
                             trigger_show(state);
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
-                            show_context_menu(hwnd);
+                            show_context_menu(hwnd, state);
                         }
                         _ => {}
-                    }
-                }
-                return 0;
-            }
-            WM_COMMAND => {
-                let cmd_id = wparam & 0xffff;
-                if !state_ptr.is_null() {
-                    let state = &*state_ptr;
-                    if cmd_id == MENU_SHOW {
-                        trigger_show(state);
-                    } else if cmd_id == MENU_EXIT {
-                        trigger_exit(state);
                     }
                 }
                 return 0;
@@ -340,6 +461,8 @@ mod win_impl {
     pub fn run_tray_thread(
         ctx: egui::Context,
         tx: Sender<TrayEvent>,
+        main_hwnd: Arc<AtomicUsize>,
+        exit_requested: Arc<AtomicBool>,
         ready_tx: Sender<usize>,
     ) {
         unsafe {
@@ -371,7 +494,13 @@ mod win_impl {
             }
 
             let hicon = create_tray_hicon();
-            let state = Box::new(TrayState { ctx, tx, hicon });
+            let state = Box::new(TrayState {
+                ctx,
+                tx,
+                main_hwnd,
+                exit_requested,
+                hicon,
+            });
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
@@ -393,7 +522,6 @@ mod win_impl {
                 DispatchMessageW(&msg);
             }
 
-            // Cleanup icon and heap state on thread exit.
             let state = Box::from_raw(state_ptr);
             if state.hicon != 0 {
                 DestroyIcon(state.hicon);
