@@ -309,9 +309,9 @@ mod win_cap {
                         Ok(None)
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        // Sunshine anti-starvation pattern: yield briefly without holding the
-                        // unfair D3D11 device lock so the encoder thread is never starved on static screens.
-                        thread::sleep(Duration::from_millis(10));
+                        // Brief 1ms yield without holding the D3D11 lock: prevents encoder
+                        // starvation on static screens while never missing a 60/120Hz VSync.
+                        thread::sleep(Duration::from_millis(1));
                         Ok(None)
                     }
                     Err(e)

@@ -1159,8 +1159,6 @@ mod win_view {
                 right: 100 + win_w,
                 bottom: 100 + win_h,
             };
-            let mut top_hover_since: Option<Instant> = None;
-            let mut fs_menu_shown = false;
 
             let mut msg = MSG::default();
             while !callbacks.closed {
@@ -1176,51 +1174,20 @@ mod win_view {
                 if callbacks.toggle_fullscreen {
                     callbacks.toggle_fullscreen = false;
                     toggle_borderless_fullscreen(hwnd, &mut is_fullscreen, &mut saved_rect);
-                    top_hover_since = None;
-                    fs_menu_shown = false;
-                    if is_fullscreen {
-                        let _ = SetMenu(hwnd, None);
-                    } else if let Some(m) = active_menu {
+                    // Always keep the top menu bar visible, even in fullscreen!
+                    if let Some(m) = active_menu {
                         let _ = SetMenu(hwnd, m);
                         let _ = DrawMenuBar(hwnd);
                     }
                     callbacks.moved_or_sized = true;
                 }
 
-                // In fullscreen mode: hover cursor at top edge for 2 seconds to reveal menu bar.
-                if is_fullscreen {
-                    let mut pt = POINT::default();
-                    let mut wrc = RECT::default();
-                    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut wrc).is_ok() {
-                        if pt.y <= wrc.top + 10 && pt.x >= wrc.left && pt.x <= wrc.right {
-                            let since = *top_hover_since.get_or_insert_with(Instant::now);
-                            if !fs_menu_shown && since.elapsed() >= Duration::from_secs(2) {
-                                if let Some(m) = active_menu {
-                                    let _ = SetMenu(hwnd, m);
-                                    let _ = DrawMenuBar(hwnd);
-                                    fs_menu_shown = true;
-                                    callbacks.moved_or_sized = true;
-                                }
-                            }
-                        } else if fs_menu_shown && pt.y > wrc.top + 64 {
-                            let _ = SetMenu(hwnd, None);
-                            fs_menu_shown = false;
-                            top_hover_since = None;
-                            callbacks.moved_or_sized = true;
-                        } else if !fs_menu_shown {
-                            top_hover_since = None;
-                        }
-                    }
-                }
-
                 if callbacks.menu_dirty {
                     callbacks.menu_dirty = false;
                     if let Some(new_m) = build_viewer_menu(&callbacks) {
                         let old = active_menu.replace(new_m);
-                        if !is_fullscreen || fs_menu_shown {
-                            let _ = SetMenu(hwnd, new_m);
-                            let _ = DrawMenuBar(hwnd);
-                        }
+                        let _ = SetMenu(hwnd, new_m);
+                        let _ = DrawMenuBar(hwnd);
                         if let Some(om) = old {
                             let _ = DestroyMenu(om);
                         }

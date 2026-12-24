@@ -446,11 +446,13 @@ fn run_host_loop(
                         }
                     } else if allow_control {
                         // First requester wins immediately when `允许控制` is enabled.
+                        logger::info("remote", format!("自动授予控制权：{name} ({peer_id})"));
                         controller = Some((peer_id.clone(), name.clone()));
                         pending_req = None;
                         send_ctrl_to(&rt_cmd_tx, &peer_id, &RemoteControlMsg::ControlGranted);
                         let _ = ui_tx.send(HostUiEvent::ControllerChanged(Some((peer_id, name))));
                     } else {
+                        logger::info("remote", format!("收到控制请求（待手动同意）：{name} ({peer_id})"));
                         pending_req = Some((peer_id.clone(), name.clone()));
                         let _ = ui_tx.send(HostUiEvent::ControlRequested { peer_id, name });
                     }
@@ -619,13 +621,14 @@ fn run_host_loop(
 
         let frame_interval = Duration::from_micros(1_000_000 / enc.params().fps.max(15) as u64);
         let elapsed = last_encode_at.elapsed();
-        let timeout_ms = if elapsed < frame_interval {
-            (frame_interval - elapsed).as_millis().min(20) as u32
-        } else {
-            16
-        };
-
-        let acquired = match cap.acquire_frame(timeout_ms) {
+        if elapsed < frame_interval {
+            let rem = frame_interval - elapsed;
+            if rem > Duration::from_millis(2) {
+                thread::sleep(rem - Duration::from_millis(2));
+            }
+        }
+        // Tight 4ms acquire timeout so we latch onto every 60/120Hz VSync cleanly.
+        let acquired = match cap.acquire_frame(4) {
             Ok(f) => f,
             Err(e) => {
                 logger::warn("remote", format!("抓屏异常：{e}"));

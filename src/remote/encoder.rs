@@ -69,6 +69,8 @@ mod win_enc {
         GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
     const CODECAPI_AV_ENC_COMMON_BUFFER_SIZE: GUID =
         GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
+    const CODECAPI_AV_ENC_COMMON_QUALITY: GUID =
+        GUID::from_u128(0xfcbf57a3_7ea5_4b0c_9644_69b40c39c391);
     const CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT: GUID =
         GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
     const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
@@ -226,14 +228,15 @@ mod win_enc {
                 let codec_api = mft.cast::<ICodecAPI>().ok();
                 if let Some(ref api) = codec_api {
                     set_codec_bool(api, &CODECAPI_AV_LOW_LATENCY_MODE, true);
-                    // 3 = LowDelayVBR (fallback CBR=0 ignored gracefully if unsupported)
-                    set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 3);
+                    // 0 = CBR (consistent high LAN clarity & bitrate), with high quality target
+                    set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0);
+                    set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_QUALITY, 90);
                     set_codec_u32(
                         api,
                         &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
                         params.bitrate_kbps * 1000,
                     );
-                    let vbv = (params.bitrate_kbps * 1000 / params.fps.max(1)).max(65_536);
+                    let vbv = (params.bitrate_kbps * 1000 / params.fps.max(1)).max(131_072);
                     set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, vbv);
                     set_codec_u32(api, &CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT, 0);
                 }
@@ -418,10 +421,10 @@ mod win_enc {
                             .map_err(|e| format!("ProcessInput 失败：{e}"))?;
                     }
 
-                    // 3d. Non-blocking short poll (up to ~3ms) so GPU outputs emit on the same
-                    //     frame without ever deadlocking if the driver wants another priming frame.
+                    // 3d. Ultra-fast non-blocking poll (up to ~2ms in 100us steps) so GPU outputs
+                    //     emit on the exact same VSync without ever deadlocking.
                     let poll_deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(3);
+                        std::time::Instant::now() + std::time::Duration::from_millis(2);
                     loop {
                         let mut got_output = false;
                         while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
@@ -441,7 +444,7 @@ mod win_enc {
                         {
                             break;
                         }
-                        std::thread::sleep(std::time::Duration::from_micros(300));
+                        std::thread::sleep(std::time::Duration::from_micros(100));
                     }
                 } else {
                     self.mft
