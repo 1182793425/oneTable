@@ -398,11 +398,17 @@ fn run_host_loop(
                         encoder = None;
                         frame_id = 1;
                     } else if let Some(ref enc) = encoder {
+                        let (mw, mh) = capturer
+                            .as_ref()
+                            .map(|c| (c.width, c.height))
+                            .unwrap_or((enc.params().width, enc.params().height));
                         send_ctrl_to(
                             &rt_cmd_tx,
                             &peer_id,
                             &RemoteControlMsg::StreamStarted {
                                 params: enc.params().clone(),
+                                host_max_w: mw,
+                                host_max_h: mh,
                             },
                         );
                     }
@@ -646,6 +652,8 @@ fn run_host_loop(
                             v_pid,
                             &RemoteControlMsg::StreamStarted {
                                 params: negotiated.clone(),
+                                host_max_w: cap.width,
+                                host_max_h: cap.height,
                             },
                         );
                     }
@@ -1040,8 +1048,17 @@ impl RemoteViewerSession {
     /// Returns `(keep_open, optional_status_message)`.
     pub fn handle_ctrl_from_host(&mut self, msg: RemoteControlMsg) -> (bool, Option<String>) {
         match msg {
-            RemoteControlMsg::StreamStarted { params } => {
-                self.params = params;
+            RemoteControlMsg::StreamStarted {
+                params,
+                host_max_w,
+                host_max_h,
+            } => {
+                self.params = params.clone();
+                self.viewer.send(ViewerCmd::StreamInfo {
+                    params,
+                    host_max_w,
+                    host_max_h,
+                });
                 self.viewer.send(ViewerCmd::ResetFec);
                 (true, None)
             }
@@ -1075,7 +1092,7 @@ impl RemoteViewerSession {
         self.viewer.send(ViewerCmd::RawVideoShard(packet.to_vec()));
     }
 
-    pub fn poll_tick(&mut self, rtt_ms: u32) {
+    pub fn poll_tick(&mut self, rtt_ms: u32, tx_bps: u64, rx_bps: u64, conn_mode: String) {
         let mut actions = Vec::new();
         while let Ok(act) = self.ui_rx.try_recv() {
             actions.push(act);
@@ -1090,7 +1107,12 @@ impl RemoteViewerSession {
         }
 
         self.rtt_ms.store(rtt_ms, Ordering::Relaxed);
-        self.viewer.send(ViewerCmd::SetRttMs(rtt_ms));
+        self.viewer.send(ViewerCmd::SetNetStats {
+            rtt_ms,
+            tx_bps,
+            rx_bps,
+            conn_mode,
+        });
         if self.last_hb_at.elapsed() >= VIEWER_HB_INTERVAL {
             self.last_hb_at = Instant::now();
             if let Some(payload) = encode_ctrl(&RemoteControlMsg::ViewerHeartbeat) {

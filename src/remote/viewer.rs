@@ -28,8 +28,19 @@ pub enum ViewerCmd {
     RawVideoShard(Vec<u8>),
     /// Reset FEC receiver when stream parameters change.
     ResetFec,
-    /// Update current peer RTT (used for FEC timeout & IDR cooldown).
-    SetRttMs(u32),
+    /// Host confirmed negotiated stream parameters and native monitor resolution cap.
+    StreamInfo {
+        params: StreamParams,
+        host_max_w: u32,
+        host_max_h: u32,
+    },
+    /// Update live network telemetry (RTT, upload/download speed, connection mode).
+    SetNetStats {
+        rtt_ms: u32,
+        tx_bps: u64,
+        rx_bps: u64,
+        conn_mode: String,
+    },
     /// Update hardware cursor bitmap shape (BGRA 32bpp).
     CursorShape {
         width: u32,
@@ -122,7 +133,8 @@ mod win_view {
                     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
                     ID3D11VideoProcessorOutputView, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+                    D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
                     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
                     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
                     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
@@ -157,11 +169,12 @@ mod win_view {
                 WindowsAndMessaging::{
                     AppendMenuW, CreateIconIndirect, CreateMenu, CreatePopupMenu, CreateWindowExW,
                     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-                    DrawMenuBar, GetClientRect, GetWindowLongPtrW, GetWindowRect,
+                    DrawMenuBar, GetClientRect, GetWindowLongPtrW, GetWindowRect, ModifyMenuW,
                     PeekMessageW, RegisterClassW, SetCursor, SetMenu, SetWindowLongPtrW,
                     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
                     GWLP_USERDATA, GWL_STYLE, HCURSOR, HICON, HMENU, HWND_TOP, ICONINFO,
-                    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE,
+                    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_HELP, MF_POPUP, MF_SEPARATOR,
+                    MF_STRING, MSG, PM_REMOVE,
                     SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, WM_CLOSE,
                     WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
                     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -206,17 +219,31 @@ mod win_view {
     const ID_RES_720: usize = 2030;
     const ID_RES_1080: usize = 2031;
     const ID_RES_1440: usize = 2032;
+    const ID_RES_2160: usize = 2034;
+    const ID_RES_NATIVE: usize = 2035;
     const ID_FPS_30: usize = 2040;
     const ID_FPS_60: usize = 2041;
     const ID_FPS_120: usize = 2042;
     const ID_BR_8: usize = 2050;
     const ID_BR_15: usize = 2051;
+    const ID_BR_20: usize = 2054;
     const ID_BR_30: usize = 2052;
     const ID_BR_50: usize = 2053;
     const ID_CODEC_264: usize = 2060;
     const ID_CODEC_265: usize = 2061;
     const ID_FULLSCREEN: usize = 2070;
     const ID_DISCONNECT: usize = 2071;
+    const ID_NET_TELEMETRY: usize = 2099;
+
+    fn fmt_speed_short(bps: u64) -> String {
+        if bps >= 1_000_000 {
+            format!("{:.1} MB/s", bps as f64 / 1_000_000.0)
+        } else if bps >= 1_000 {
+            format!("{:.0} KB/s", bps as f64 / 1_000.0)
+        } else {
+            format!("{bps} B/s")
+        }
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -229,6 +256,9 @@ mod win_view {
         overlay: OverlayHandle,
         control_state: ViewerControlState,
         params: StreamParams,
+        host_max_w: u32,
+        host_max_h: u32,
+        telemetry_text: String,
         pen_enabled: bool,
         pen_drawing: bool,
         pen_last: Option<(f32, f32)>,
@@ -344,20 +374,40 @@ mod win_view {
             let _ = AppendMenuW(bar, MF_POPUP, sz_menu.0 as usize, PCWSTR(title.as_ptr()));
         }
 
-        // 5. Stream quality submenu (resolution / fps / bitrate / codec)
+        // 5. Stream quality submenu (resolution capped by host native max / fps / bitrate / codec)
         if let Ok(q_menu) = CreatePopupMenu() {
-            for (id, h, lbl) in [
-                (ID_RES_720, 720u32, "分辨率：720p"),
-                (ID_RES_1080, 1080, "分辨率：1080p"),
-                (ID_RES_1440, 1440, "分辨率：1440p"),
+            let max_w = cb.host_max_w.max(1280);
+            let max_h = cb.host_max_h.max(720);
+            let mut has_native_in_presets = false;
+            for (id, w, h, lbl) in [
+                (ID_RES_720, 1280u32, 720u32, "分辨率：720p (1280×720)"),
+                (ID_RES_1080, 1920, 1080, "分辨率：1080p (1920×1080)"),
+                (ID_RES_1440, 2560, 1440, "分辨率：1440p (2560×1440)"),
+                (ID_RES_2160, 3840, 2160, "分辨率：4K (3840×2160)"),
             ] {
-                let w = to_wide(lbl);
-                let f = if cb.params.height == h {
+                if w > max_w || h > max_h {
+                    continue;
+                }
+                if w == max_w && h == max_h {
+                    has_native_in_presets = true;
+                }
+                let w_str = to_wide(lbl);
+                let f = if cb.params.width == w && cb.params.height == h {
                     MF_STRING | MF_CHECKED
                 } else {
                     MF_STRING
                 };
-                let _ = AppendMenuW(q_menu, f, id, PCWSTR(w.as_ptr()));
+                let _ = AppendMenuW(q_menu, f, id, PCWSTR(w_str.as_ptr()));
+            }
+            if !has_native_in_presets {
+                let lbl = format!("分辨率：原生 ({max_w}×{max_h})");
+                let w_str = to_wide(&lbl);
+                let f = if cb.params.width == max_w && cb.params.height == max_h {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(q_menu, f, ID_RES_NATIVE, PCWSTR(w_str.as_ptr()));
             }
             let _ = AppendMenuW(q_menu, MF_SEPARATOR, 0, PCWSTR::null());
             for (id, fps, lbl) in [
@@ -377,6 +427,7 @@ mod win_view {
             for (id, mbps, lbl) in [
                 (ID_BR_8, 8u32, "码率：8 Mbps"),
                 (ID_BR_15, 15, "码率：15 Mbps"),
+                (ID_BR_20, 20, "码率：20 Mbps (推荐)"),
                 (ID_BR_30, 30, "码率：30 Mbps"),
                 (ID_BR_50, 50, "码率：50 Mbps"),
             ] {
@@ -410,6 +461,15 @@ mod win_view {
         let _ = AppendMenuW(bar, MF_STRING, ID_FULLSCREEN, PCWSTR(fs_w.as_ptr()));
         let disc_w = to_wide("断开");
         let _ = AppendMenuW(bar, MF_STRING, ID_DISCONNECT, PCWSTR(disc_w.as_ptr()));
+
+        // 7. Right-aligned live network telemetry (connection mode · RTT · TX/RX speed · FPS)
+        let tel_w = to_wide(&cb.telemetry_text);
+        let _ = AppendMenuW(
+            bar,
+            MF_STRING | MF_HELP,
+            ID_NET_TELEMETRY,
+            PCWSTR(tel_w.as_ptr()),
+        );
 
         Some(bar)
     }
@@ -575,6 +635,20 @@ mod win_view {
                 .video_device
                 .CreateVideoProcessor(&vp_enum, 0)
                 .map_err(|e| format!("Viewer CreateVideoProcessor 失败：{e}"))?;
+
+            // Match host encoder's exact Full-Range (0-255) BT.709 NV12 -> Full-Range (0-255) sRGB
+            // so blacks stay pure black and colors stay crisp & identical to the host monitor!
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (2 << 4), // YCbCr_Matrix=1 (BT.709), Nominal_Range=2 (0-255)
+            };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: 2 << 4, // RGB_Range=0 (Full 0-255), Nominal_Range=2 (0-255)
+            };
+            self.video_ctx
+                .VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            self.video_ctx
+                .VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+
             self.vp_enum = Some(vp_enum);
             self.processor = Some(processor);
             self.src_w = src_w;
@@ -798,14 +872,16 @@ mod win_view {
                             cb.pen_width = (cb.pen_width - 1.0).max(1.0);
                             cb.menu_dirty = true;
                         }
-                        ID_RES_720 | ID_RES_1080 | ID_RES_1440 => {
+                        ID_RES_720 | ID_RES_1080 | ID_RES_1440 | ID_RES_2160 | ID_RES_NATIVE => {
                             let (w, h) = match id {
                                 ID_RES_720 => (1280, 720),
                                 ID_RES_1080 => (1920, 1080),
-                                _ => (2560, 1440),
+                                ID_RES_1440 => (2560, 1440),
+                                ID_RES_2160 => (3840, 2160),
+                                _ => (cb.host_max_w.max(1280), cb.host_max_h.max(720)),
                             };
-                            cb.params.width = w;
-                            cb.params.height = h;
+                            cb.params.width = w.min(cb.host_max_w.max(1280));
+                            cb.params.height = h.min(cb.host_max_h.max(720));
                             cb.menu_dirty = true;
                             let _ = cb
                                 .ui_tx
@@ -822,10 +898,11 @@ mod win_view {
                                 .ui_tx
                                 .send(ViewerUiAction::UpdateParams(cb.params.clone()));
                         }
-                        ID_BR_8 | ID_BR_15 | ID_BR_30 | ID_BR_50 => {
+                        ID_BR_8 | ID_BR_15 | ID_BR_20 | ID_BR_30 | ID_BR_50 => {
                             cb.params.bitrate_kbps = match id {
                                 ID_BR_8 => 8_000,
                                 ID_BR_15 => 15_000,
+                                ID_BR_20 => 20_000,
                                 ID_BR_30 => 30_000,
                                 _ => 50_000,
                             };
@@ -1116,6 +1193,9 @@ mod win_view {
                 overlay: overlay.clone(),
                 control_state: ViewerControlState::ViewOnly,
                 params: initial_params,
+                host_max_w: 1920,
+                host_max_h: 1080,
+                telemetry_text: "连接中 · --ms · ↑0 B/s  ↓0 B/s".to_string(),
                 pen_enabled: false,
                 pen_drawing: false,
                 pen_last: None,
@@ -1151,6 +1231,9 @@ mod win_view {
             let mut decoder: Option<MftHardwareDecoder> = None;
             let mut fec_rx = VideoFecReceiver::new();
             let mut rtt_ms: u32 = 20;
+            let mut tx_bps: u64 = 0;
+            let mut rx_bps: u64 = 0;
+            let mut conn_mode = "连接中".to_string();
             let mut fps_counter: u32 = 0;
             let mut rx_shard_counter: u64 = 0;
             let mut dec_us_accum: u64 = 0;
@@ -1285,8 +1368,28 @@ mod win_view {
                         ViewerCmd::ResetFec => {
                             fec_rx.reset_for_idr();
                         }
-                        ViewerCmd::SetRttMs(r) => {
+                        ViewerCmd::StreamInfo {
+                            params,
+                            host_max_w,
+                            host_max_h,
+                        } => {
+                            callbacks.params = params;
+                            if host_max_w >= 320 && host_max_h >= 180 {
+                                callbacks.host_max_w = host_max_w;
+                                callbacks.host_max_h = host_max_h;
+                            }
+                            callbacks.menu_dirty = true;
+                        }
+                        ViewerCmd::SetNetStats {
+                            rtt_ms: r,
+                            tx_bps: tx,
+                            rx_bps: rx,
+                            conn_mode: mode,
+                        } => {
                             rtt_ms = r;
+                            tx_bps = tx;
+                            rx_bps = rx;
+                            conn_mode = mode;
                         }
                         ViewerCmd::CursorShape {
                             width,
@@ -1372,17 +1475,37 @@ mod win_view {
                         }
                     };
                     let title = format!(
-                        "oneTable 远程桌面 · {} [{}] · {} {}x{} · {} FPS · {} ms（F11 全屏）",
+                        "oneTable 远程桌面 · {} [{}] · {} {}x{} · {} FPS（F11 全屏）",
                         host_name,
                         mode_str,
                         callbacks.params.codec.label(),
                         callbacks.params.width,
                         callbacks.params.height,
                         fps,
-                        rtt_ms,
                     );
                     let tw = to_wide(&title);
                     let _ = SetWindowTextW(hwnd, PCWSTR(tw.as_ptr()));
+
+                    // Update right-aligned live telemetry directly on the top menu bar!
+                    callbacks.telemetry_text = format!(
+                        "{} · {}ms · ↑{}  ↓{} · {} FPS",
+                        conn_mode,
+                        rtt_ms,
+                        fmt_speed_short(tx_bps),
+                        fmt_speed_short(rx_bps),
+                        fps,
+                    );
+                    if let Some(m) = active_menu {
+                        let tel_w = to_wide(&callbacks.telemetry_text);
+                        let _ = ModifyMenuW(
+                            m,
+                            ID_NET_TELEMETRY as u32,
+                            MF_BYCOMMAND | MF_STRING | MF_HELP,
+                            ID_NET_TELEMETRY,
+                            PCWSTR(tel_w.as_ptr()),
+                        );
+                        let _ = DrawMenuBar(hwnd);
+                    }
                 }
 
                 if !got_work {

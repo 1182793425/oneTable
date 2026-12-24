@@ -26,7 +26,8 @@ mod win_enc {
                     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
                     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
                     D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+                    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+                    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
                     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
                     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
                     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
@@ -48,7 +49,10 @@ mod win_enc {
                 MF_EVENT_FLAG_NO_WAIT, MF_E_TRANSFORM_NEED_MORE_INPUT,
                 MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
                 MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-                MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFMediaType_Video,
+                MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+                MF_MT_YUV_MATRIX, MFNominalRange_0_255, MFVideoPrimaries_BT709,
+                MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MF_TRANSFORM_ASYNC_UNLOCK,
+                MF_VERSION, MFMediaType_Video,
                 MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET,
             },
             System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
@@ -153,6 +157,17 @@ mod win_enc {
                 let processor = video_device
                     .CreateVideoProcessor(&vp_enum, 0)
                     .map_err(|e| format!("CreateVideoProcessor 失败：{e}"))?;
+
+                // Configure exact Full-Range (0-255) sRGB -> Full-Range (0-255) BT.709 NV12
+                // so desktop colors NEVER get compressed to washed-out 16-235 studio range!
+                let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: 2 << 4, // RGB_Range=0 (Full 0-255), Nominal_Range=2 (0-255)
+                };
+                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (2 << 4), // YCbCr_Matrix=1 (BT.709), Nominal_Range=2 (0-255)
+                };
+                video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+                video_ctx.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
 
                 // 2. Allocate 4-slot NV12 ring pool so async MFT never reads overwritten textures.
                 let mut nv12_ring = Vec::with_capacity(RING_SLOTS);
@@ -648,6 +663,10 @@ mod win_enc {
             ((params.width as u64) << 32) | (params.height as u64),
         );
         let _ = mt.SetUINT64(&MF_MT_FRAME_RATE, ((params.fps as u64) << 32) | 1u64);
+        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         Ok(mt)
     }
 
@@ -661,6 +680,10 @@ mod win_enc {
             ((params.width as u64) << 32) | (params.height as u64),
         );
         let _ = mt.SetUINT64(&MF_MT_FRAME_RATE, ((params.fps as u64) << 32) | 1u64);
+        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         Ok(mt)
     }
 

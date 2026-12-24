@@ -45,7 +45,7 @@ impl Default for StreamParams {
             width: 1920,
             height: 1080,
             fps: 60,
-            bitrate_kbps: 15_000,
+            bitrate_kbps: 20_000,
             codec: VideoCodec::H264,
         }
     }
@@ -59,8 +59,14 @@ pub enum RemoteControlMsg {
     UpdateParams { params: StreamParams },
     /// Viewer disconnects from remote session.
     StopWatch,
-    /// Host confirms negotiated actual stream parameters (e.g. clamped to monitor size).
-    StreamStarted { params: StreamParams },
+    /// Host confirms negotiated actual stream parameters & its native max monitor resolution.
+    StreamStarted {
+        params: StreamParams,
+        #[serde(default)]
+        host_max_w: u32,
+        #[serde(default)]
+        host_max_h: u32,
+    },
     /// Host stopped sharing desktop.
     HostStopped,
     /// Viewer requests an immediate IDR keyframe (on start or unrecoverable packet loss).

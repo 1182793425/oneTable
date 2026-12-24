@@ -575,6 +575,14 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
     };
 
     thread::spawn(move || {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -620,6 +628,19 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
             let mut outbound_down: Option<OutboundDownFlood> = None;
             let mut reassembler = MultipathReassembler::default();
             let mut next_msg_id: u32 = 1;
+
+            // Preemptive outbound pacing queue for Stream/Bulk shards + reusable zero-alloc buffers.
+            const MAX_BULK_QUEUE: usize = 256;
+            struct QueuedBulkPkt {
+                dst_peer_id: String,
+                class: TrafficClass,
+                seq: u64,
+                payload: Vec<u8>,
+            }
+            let mut bulk_tx_queue: std::collections::VecDeque<QueuedBulkPkt> =
+                std::collections::VecDeque::with_capacity(MAX_BULK_QUEUE);
+            let mut tx_scratch: Vec<u8> = Vec::with_capacity(2048);
+            let mut relay_scratch: Vec<u8> = Vec::with_capacity(2048);
 
             let mut hb_tick = time::interval(Duration::from_millis(500));
             let mut test_tick = time::interval(Duration::from_millis(5));
@@ -690,16 +711,20 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 class,
                                 payloads,
                             } => {
-                                send_batch_payloads(
-                                    &sock_v4,
-                                    sock_v6.as_ref(),
-                                    &mut peers,
-                                    &self_peer_id,
-                                    &dst_peer_id,
-                                    class,
-                                    &payloads,
-                                )
-                                .await;
+                                // Enqueue into preemptive bounded queue (drop oldest Stream shards on
+                                // congestion to prevent bufferbloat; drained 8 pkts/turn below so
+                                // Realtime mouse/keyboard ALWAYS preempts video bursts mid-frame!).
+                                for (idx, payload) in payloads.into_iter().enumerate() {
+                                    if bulk_tx_queue.len() >= MAX_BULK_QUEUE {
+                                        let _ = bulk_tx_queue.pop_front();
+                                    }
+                                    bulk_tx_queue.push_back(QueuedBulkPkt {
+                                        dst_peer_id: dst_peer_id.clone(),
+                                        class,
+                                        seq: idx as u64,
+                                        payload,
+                                    });
+                                }
                             }
                             KernelCmd::BroadcastData { class, payload } => {
                                 let peer_ids: Vec<String> = peers.keys().cloned().collect();
@@ -803,6 +828,38 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                     &emit,
                                 ).await;
                             }
+                            // Drain up to 15 more already-buffered LAN/P2P packets in a tight burst
+                            // without re-entering tokio::select!, while keeping preemption < 0.05ms.
+                            for _ in 0..15 {
+                                match sock_v4.try_recv_from(&mut buf_v4) {
+                                    Ok((bn, bfrom)) => {
+                                        let bpkt = &buf_v4[..bn];
+                                        if let Some(frame) = Frame::decode(bpkt) {
+                                            handle_incoming_frame(
+                                                &sock_v4,
+                                                sock_v6.as_ref(),
+                                                &mut peers,
+                                                &mut peer_net_info,
+                                                &self_peer_id,
+                                                local_nat_cur,
+                                                local_candidates.iter().any(|c| c.kind == "ipv6"),
+                                                local_vlan_joined,
+                                                local_remote_sharing,
+                                                &mut active_test,
+                                                &mut inbound_uploads,
+                                                &mut outbound_down,
+                                                &mut reassembler,
+                                                frame,
+                                                bn,
+                                                bfrom,
+                                                false,
+                                                &emit,
+                                            ).await;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                         }
                     }
 
@@ -862,16 +919,20 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 class,
                                 payloads,
                             } => {
-                                send_batch_payloads(
-                                    &sock_v4,
-                                    sock_v6.as_ref(),
-                                    &mut peers,
-                                    &self_peer_id,
-                                    &dst_peer_id,
-                                    class,
-                                    &payloads,
-                                )
-                                .await;
+                                // Enqueue into preemptive bounded queue (drop oldest Stream shards on
+                                // congestion to prevent bufferbloat; drained 8 pkts/turn below so
+                                // Realtime mouse/keyboard ALWAYS preempts video bursts mid-frame!).
+                                for (idx, payload) in payloads.into_iter().enumerate() {
+                                    if bulk_tx_queue.len() >= MAX_BULK_QUEUE {
+                                        let _ = bulk_tx_queue.pop_front();
+                                    }
+                                    bulk_tx_queue.push_back(QueuedBulkPkt {
+                                        dst_peer_id: dst_peer_id.clone(),
+                                        class,
+                                        seq: idx as u64,
+                                        payload,
+                                    });
+                                }
                             }
                             KernelCmd::BroadcastData { class, payload } => {
                                 let peer_ids: Vec<String> = peers.keys().cloned().collect();
@@ -890,6 +951,72 @@ pub fn start_kernel(self_peer_id: String, egui_ctx: eframe::egui::Context) -> Ke
                                 }
                             }
                             _ => {}
+                        }
+                    }
+
+                    // Preemptive Stream/Bulk drainer: sends up to 8 packets per turn using
+                    // zero-allocation Frame::encode_into, then yields back to `select! { biased; }`
+                    // so Realtime input & incoming UDP packets preempt within < 0.05ms!
+                    _ = tokio::task::yield_now(), if !bulk_tx_queue.is_empty() => {
+                        let now = Instant::now();
+                        let mut cached_peer: Option<(String, SocketAddr, bool)> = None;
+                        for _ in 0..8 {
+                            let Some(item) = bulk_tx_queue.pop_front() else {
+                                break;
+                            };
+                            let target = match &cached_peer {
+                                Some((pid, addr, is_relay)) if pid == &item.dst_peer_id => {
+                                    Some((*addr, *is_relay))
+                                }
+                                _ => {
+                                    let route = select_route(&mut peers, &item.dst_peer_id, now);
+                                    let resolved = match &route {
+                                        ActiveRoute::Direct { addr, .. } => Some((*addr, false)),
+                                        ActiveRoute::Relay { via_peer_id } => peers
+                                            .get(via_peer_id)
+                                            .and_then(|r| r.best_direct_path_readonly(now))
+                                            .map(|(a, _, _)| (a, true)),
+                                        ActiveRoute::Probing => None,
+                                    };
+                                    if let Some((a, r)) = resolved {
+                                        cached_peer = Some((item.dst_peer_id.clone(), a, r));
+                                    }
+                                    resolved
+                                }
+                            };
+                            let Some((addr, is_relay)) = target else {
+                                continue;
+                            };
+                            Frame::encode_into(
+                                FrameKind::Data,
+                                item.class,
+                                0,
+                                item.seq,
+                                &self_peer_id,
+                                &item.dst_peer_id,
+                                &item.payload,
+                                &mut tx_scratch,
+                            );
+                            let wire: &[u8] = if is_relay {
+                                Frame::encode_into(
+                                    FrameKind::Relay,
+                                    item.class,
+                                    0,
+                                    item.seq,
+                                    &self_peer_id,
+                                    &item.dst_peer_id,
+                                    &tx_scratch,
+                                    &mut relay_scratch,
+                                );
+                                &relay_scratch
+                            } else {
+                                &tx_scratch
+                            };
+                            if send_udp_dual(&sock_v4, sock_v6.as_ref(), wire, addr).await {
+                                if let Some(l) = peers.get_mut(&item.dst_peer_id) {
+                                    l.stats.record_tx(wire.len());
+                                }
+                            }
                         }
                     }
 

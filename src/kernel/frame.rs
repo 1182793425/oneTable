@@ -80,24 +80,49 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn encode(&self) -> Vec<u8> {
-        let src_b = self.src.as_bytes();
+    /// Zero-allocation encoder that writes directly into a reusable scratch buffer.
+    pub fn encode_into(
+        kind: FrameKind,
+        class: TrafficClass,
+        flags: u8,
+        seq: u64,
+        src: &str,
+        dst: &str,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        let src_b = src.as_bytes();
         let src_len = src_b.len().min(MAX_PEER_ID_LEN);
-        let dst_b = self.dst.as_bytes();
+        let dst_b = dst.as_bytes();
         let dst_len = dst_b.len().min(MAX_PEER_ID_LEN);
 
-        let mut buf = Vec::with_capacity(18 + src_len + dst_len + self.payload.len());
-        buf.extend_from_slice(MAGIC);
-        buf.push(VERSION);
-        buf.push(self.kind as u8);
-        buf.push(self.class as u8);
-        buf.push(self.flags);
-        buf.extend_from_slice(&self.seq.to_be_bytes());
-        buf.push(src_len as u8);
-        buf.extend_from_slice(&src_b[..src_len]);
-        buf.push(dst_len as u8);
-        buf.extend_from_slice(&dst_b[..dst_len]);
-        buf.extend_from_slice(&self.payload);
+        out.clear();
+        out.reserve(18 + src_len + dst_len + payload.len());
+        out.extend_from_slice(MAGIC);
+        out.push(VERSION);
+        out.push(kind as u8);
+        out.push(class as u8);
+        out.push(flags);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.push(src_len as u8);
+        out.extend_from_slice(&src_b[..src_len]);
+        out.push(dst_len as u8);
+        out.extend_from_slice(&dst_b[..dst_len]);
+        out.extend_from_slice(payload);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        Self::encode_into(
+            self.kind,
+            self.class,
+            self.flags,
+            self.seq,
+            &self.src,
+            &self.dst,
+            &self.payload,
+            &mut buf,
+        );
         buf
     }
 
