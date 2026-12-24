@@ -74,6 +74,7 @@ pub fn spawn_viewer_window(
     on_input: impl Fn(RemoteInputEvent) + Send + Sync + 'static,
     on_stroke: impl Fn(StrokeSeg) + Send + 'static,
     on_need_idr: impl Fn(&'static str) + Send + 'static,
+    on_feedback: impl Fn(u16, u32) + Send + 'static,
     on_closed: impl Fn() + Send + 'static,
 ) -> (ViewerHandle, Receiver<ViewerUiAction>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -90,6 +91,7 @@ pub fn spawn_viewer_window(
                 on_input,
                 on_stroke,
                 on_need_idr,
+                on_feedback,
                 on_closed,
             );
         });
@@ -104,6 +106,7 @@ pub fn spawn_viewer_window(
             on_input,
             on_stroke,
             on_need_idr,
+            on_feedback,
             on_closed,
         );
     }
@@ -1235,6 +1238,7 @@ mod win_view {
         on_input: impl Fn(RemoteInputEvent) + Send + Sync + 'static,
         on_stroke: impl Fn(StrokeSeg) + Send + 'static,
         on_need_idr: impl Fn(&'static str) + Send + 'static,
+        on_feedback: impl Fn(u16, u32) + Send + 'static,
         on_closed: impl Fn() + Send + 'static,
     ) {
         unsafe {
@@ -1350,6 +1354,11 @@ mod win_view {
             let mut dec_frames_accum: u32 = 0;
             let mut consecutive_empty_decodes: u32 = 0;
             let mut idr_req_counter: u32 = 0;
+            // 1 Hz receiver-side feedback to the host (real frame loss + received video bitrate).
+            let mut fb_idr: u32 = 0;
+            let mut fb_prev_delivered: u64 = 0;
+            let mut fb_prev_dropped: u64 = 0;
+            let mut fb_rx_bytes: u64 = 0;
             let mut h265_fallback_sent = false;
             let mut last_stat_at = Instant::now();
             let mut last_log_at = Instant::now();
@@ -1421,6 +1430,7 @@ mod win_view {
                     match cmd {
                         ViewerCmd::RawVideoShard(pkt) => {
                             rx_shard_counter += 1;
+                            fb_rx_bytes += pkt.len() as u64;
                             for act in fec_rx.push_packet(&pkt, rtt_ms) {
                                 match act {
                                     RecvAction::FrameReady(frame) => {
@@ -1515,11 +1525,13 @@ mod win_view {
                                             consecutive_empty_decodes = 0;
                                             fec_rx.reset_for_idr();
                                             idr_req_counter += 1;
+                                        fb_idr += 1;
                                             on_need_idr("decoder_stall");
                                         }
                                     }
                                     RecvAction::NeedIdr(reason) => {
                                         idr_req_counter += 1;
+                                        fb_idr += 1;
                                         on_need_idr(reason);
                                     }
                                 }
@@ -1604,6 +1616,7 @@ mod win_view {
 
                 if let Some(RecvAction::NeedIdr(reason)) = fec_rx.poll_timeout(rtt_ms) {
                     idr_req_counter += 1;
+                                        fb_idr += 1;
                     on_need_idr(reason);
                 }
 
@@ -1639,6 +1652,24 @@ mod win_view {
                     let fps = fps_counter;
                     fps_counter = 0;
                     last_stat_at = Instant::now();
+
+                    let d_del = fec_rx.frames_delivered.saturating_sub(fb_prev_delivered);
+                    let d_drop = fec_rx.frames_dropped.saturating_sub(fb_prev_dropped);
+                    fb_prev_delivered = fec_rx.frames_delivered;
+                    fb_prev_dropped = fec_rx.frames_dropped;
+                    let total = d_del + d_drop;
+                    let mut loss_permille = if total > 0 {
+                        ((d_drop * 1000) / total).min(1000) as u16
+                    } else {
+                        0
+                    };
+                    // Stuck waiting for a keyframe (frames silently discarded) still counts as loss.
+                    if loss_permille == 0 && fb_idr > 0 {
+                        loss_permille = 100;
+                    }
+                    on_feedback(loss_permille, ((fb_rx_bytes * 8) / 1000) as u32);
+                    fb_idr = 0;
+                    fb_rx_bytes = 0;
                     let mode_str = if callbacks.pen_enabled {
                         "画笔涂鸦中"
                     } else {

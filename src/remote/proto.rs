@@ -73,6 +73,10 @@ pub enum RemoteControlMsg {
     RequestIdr { reason: String },
     /// Viewer heartbeat (every 2s) so host can detect crashed/disconnected viewers & release control lock.
     ViewerHeartbeat,
+    /// Viewer -> host (1 Hz): REAL video-path quality (frames lost this second in permille and the
+    /// received video bitrate). Lets the host steer bitrate/FEC from the actual receiver view
+    /// instead of guessing from unrelated heartbeat-ping loss.
+    ViewerFeedback { loss_permille: u16, rx_kbps: u32 },
     /// Viewer requests exclusive control permission (only one controller allowed).
     RequestControl { requester_name: String },
     /// Controller voluntarily releases control permission.

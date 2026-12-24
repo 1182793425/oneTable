@@ -38,7 +38,7 @@ use crate::{
     logger,
 };
 
-const UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
+const UDP_BUF_BYTES: usize = 16 * 1024 * 1024;
 const SPEEDTEST_MAGIC: &[u8; 4] = b"OTST";
 const SPEEDTEST_PROBES: u32 = 20;
 const SPEEDTEST_PAYLOAD_LEN: usize = 1160;
@@ -873,7 +873,7 @@ pub fn start_kernel(
                             }
                             // Drain up to 15 more already-buffered LAN/P2P packets in a tight burst
                             // without re-entering tokio::select!, while keeping preemption < 0.05ms.
-                            for _ in 0..15 {
+                            for _ in 0..63 {
                                 match sock_v4.try_recv_from(&mut buf_v4) {
                                     Ok((bn, bfrom)) => {
                                         let bpkt = &buf_v4[..bn];

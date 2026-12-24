@@ -65,6 +65,7 @@ enum HostCtrl {
     UpdateParams { peer_id: String, params: StreamParams },
     DetachViewer { peer_id: String },
     ViewerHeartbeat { peer_id: String },
+    ViewerFeedback { peer_id: String, loss_permille: u16, rx_kbps: u32 },
     RequestControl { peer_id: String, name: String },
     ReleaseControl { peer_id: String },
     SetAllowControl(bool),
@@ -189,6 +190,16 @@ impl RemoteHostSession {
                     peer_id: peer_id.to_string(),
                 });
             }
+            RemoteControlMsg::ViewerFeedback {
+                loss_permille,
+                rx_kbps,
+            } => {
+                let _ = self.ctrl_tx.send(HostCtrl::ViewerFeedback {
+                    peer_id: peer_id.to_string(),
+                    loss_permille,
+                    rx_kbps,
+                });
+            }
             RemoteControlMsg::RequestControl { requester_name } => {
                 let _ = self.ctrl_tx.send(HostCtrl::RequestControl {
                     peer_id: peer_id.to_string(),
@@ -309,6 +320,17 @@ impl RemoteHostSession {
                     });
                     true
                 }
+                RemoteControlMsg::ViewerFeedback {
+                    loss_permille,
+                    rx_kbps,
+                } => {
+                    let _ = tx.send(HostCtrl::ViewerFeedback {
+                        peer_id: peer_id.to_string(),
+                        loss_permille,
+                        rx_kbps,
+                    });
+                    true
+                }
                 RemoteControlMsg::RequestIdr { .. } => {
                     let _ = tx.send(HostCtrl::ForceIdr);
                     true
@@ -383,6 +405,8 @@ fn run_host_loop(
     let mut idr_req_in_window: u32 = 0;
     let mut need_idr = false;
     let mut loss_pct: f32 = 0.0;
+    // Per-viewer REAL video-path feedback: (received_at, frame_loss_pct, rx_kbps).
+    let mut viewer_fb: HashMap<String, (Instant, f32, u32)> = HashMap::new();
     let mut frame_id: u32 = 1;
     let mut last_encode_at = Instant::now();
     let mut stat_at = Instant::now();
@@ -434,6 +458,7 @@ fn run_host_loop(
                     }
                 }
                 HostCtrl::DetachViewer { peer_id } => {
+                    viewer_fb.remove(&peer_id);
                     if viewers.remove(&peer_id).is_some() {
                         logger::info("remote", format!("成员退出查看：{peer_id}"));
                         let _ = ui_tx.send(HostUiEvent::ViewerCountChanged(viewers.len()));
@@ -608,8 +633,8 @@ fn run_host_loop(
                     if idr_req_in_window == 3 {
                         let new_br = ((effective_bitrate_kbps as f32) * 0.75)
                             .round()
-                            .max(3_000.0)
-                            .min(desired_params.bitrate_kbps.max(3_000) as f32)
+                            .max(1_500.0)
+                            .min(desired_params.bitrate_kbps.max(1_500) as f32)
                             as u32;
                         no_ramp_until = now_idr + Duration::from_secs(20);
                         if new_br != effective_bitrate_kbps {
@@ -631,6 +656,18 @@ fn run_host_loop(
                         last_enc_rebuild_at = now_idr;
                         idr_req_window_start = now_idr;
                         idr_req_in_window = 0;
+                    }
+                }
+                HostCtrl::ViewerFeedback {
+                    peer_id,
+                    loss_permille,
+                    rx_kbps,
+                } => {
+                    if viewers.contains_key(&peer_id) {
+                        viewer_fb.insert(
+                            peer_id,
+                            (Instant::now(), loss_permille as f32 / 10.0, rx_kbps),
+                        );
                     }
                 }
                 HostCtrl::UpdateLossPct(l) => {
@@ -695,8 +732,8 @@ fn run_host_loop(
             // Rebuilds (IDR-loop recovery, resolution change, ...) KEEP the congestion-controlled
             // bitrate instead of snapping back to the viewer's requested maximum!
             let mut start_params = desired_params.clone();
-            let max_br = desired_params.bitrate_kbps.max(2_000);
-            start_params.bitrate_kbps = effective_bitrate_kbps.clamp(2_000, max_br);
+            let max_br = desired_params.bitrate_kbps.max(1_500);
+            start_params.bitrate_kbps = effective_bitrate_kbps.clamp(1_500, max_br);
             match MftHardwareEncoder::new(
                 &cap.device,
                 &cap.context,
@@ -735,15 +772,39 @@ fn run_host_loop(
         // WAN/P2P/Relay AIMD congestion control (runs every 1s):
         // Priority: 1. Input -> 2. FPS -> 3. Quality. On loss >= 2%, step down bitrate
         // dynamically without restarting the encoder; on clean link (<0.5%), ramp back up.
+        // Prefer the viewers' REAL measured video loss (fresh < 4s); fall back to the kernel's
+        // heartbeat-ping loss only for old viewers that send no feedback.
+        let mut fb_loss: f32 = 0.0;
+        let mut fb_rx_kbps: u32 = 0;
+        let mut have_fb = false;
+        for (_, (at, l, rx)) in viewer_fb.iter() {
+            if at.elapsed() < Duration::from_secs(4) {
+                have_fb = true;
+                if *l >= fb_loss {
+                    fb_loss = *l;
+                    fb_rx_kbps = *rx;
+                }
+            }
+        }
+        let cc_loss = if have_fb { fb_loss } else { loss_pct };
+
         if last_cc_at.elapsed() >= Duration::from_secs(1) {
             last_cc_at = Instant::now();
-            let target_max = desired_params.bitrate_kbps.max(2_000);
-            let new_br = if loss_pct >= 2.0 {
+            let target_max = desired_params.bitrate_kbps.max(1_500);
+            let new_br = if cc_loss >= 2.0 {
                 // Congestion: back off and hold off ramping for 20s so we settle near the real
                 // path capacity instead of oscillating around a carrier UDP throttle.
                 no_ramp_until = Instant::now() + Duration::from_secs(20);
-                ((effective_bitrate_kbps as f32) * 0.75) as u32
-            } else if loss_pct < 0.5
+                let stepped = (effective_bitrate_kbps as f32) * 0.75;
+                // Jump straight to what the receiver actually got through (minus FEC headroom)
+                // instead of crawling down 25% per second on a hard-capped path.
+                let goodput_cap = if have_fb && fb_rx_kbps > 0 {
+                    fb_rx_kbps as f32 * 0.8
+                } else {
+                    f32::MAX
+                };
+                stepped.min(goodput_cap) as u32
+            } else if cc_loss < 0.5
                 && effective_bitrate_kbps < target_max
                 && Instant::now() >= no_ramp_until
             {
@@ -751,7 +812,7 @@ fn run_host_loop(
             } else {
                 effective_bitrate_kbps
             }
-            .clamp(2_000, target_max);
+            .clamp(1_500, target_max);
             if new_br != effective_bitrate_kbps {
                 effective_bitrate_kbps = new_br;
                 enc.set_dynamic_bitrate(new_br);
@@ -794,9 +855,9 @@ fn run_host_loop(
             .map(|until| Instant::now() < until)
             .unwrap_or(false);
         let effective_loss = if fec_boosted {
-            loss_pct.max(2.0)
+            cc_loss.max(2.0)
         } else {
-            loss_pct
+            cc_loss
         };
 
         // First drain any already-finished GPU encoded packets immediately (overlapped pipeline!).
@@ -997,6 +1058,8 @@ impl RemoteViewerSession {
         let stroke_peer = host_peer_id.clone();
         let idr_tx = rt_cmd_tx.clone();
         let idr_peer = host_peer_id.clone();
+        let fb_tx = rt_cmd_tx.clone();
+        let fb_peer = host_peer_id.clone();
 
         let (viewer, ui_rx) = spawn_viewer_window(
             host_name.clone(),
@@ -1033,6 +1096,18 @@ impl RemoteViewerSession {
                 }) {
                     let _ = idr_tx.send(KernelCmd::SendData {
                         dst_peer_id: idr_peer.clone(),
+                        class: TrafficClass::Realtime,
+                        payload,
+                    });
+                }
+            },
+            move |loss_permille: u16, rx_kbps: u32| {
+                if let Some(payload) = encode_ctrl(&RemoteControlMsg::ViewerFeedback {
+                    loss_permille,
+                    rx_kbps,
+                }) {
+                    let _ = fb_tx.send(KernelCmd::SendData {
+                        dst_peer_id: fb_peer.clone(),
                         class: TrafficClass::Realtime,
                         payload,
                     });
