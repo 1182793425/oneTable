@@ -3078,55 +3078,28 @@ impl OneTableApp {
                                                                 .map(|s| s.remote_sharing)
                                                                 .unwrap_or(false)
                                                         };
-                                                        if peer_sharing && !*is_me {
-                                                            if ui
-                                                                .add_sized(
-                                                                    [COL_REMOTE_W, 20.0],
-                                                                    egui::Button::new(
-                                                                        egui::RichText::new("查看")
-                                                                            .size(11.0)
-                                                                            .color(
-                                                                                egui::Color32::from_rgb(
-                                                                                    22, 163, 74,
-                                                                                ),
-                                                                            ),
-                                                                    )
-                                                                    .small(),
-                                                                )
-                                                                .on_hover_text("点击查看对方远程桌面")
-                                                                .clicked()
-                                                            {
-                                                                watch_peer = Some((
-                                                                    pid.clone(),
-                                                                    peer.identity
-                                                                        .display_name
-                                                                        .clone(),
-                                                                ));
-                                                            }
-                                                        } else {
-                                                            ui.add_sized(
-                                                                [COL_REMOTE_W, 20.0],
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(
-                                                                        if peer_sharing {
-                                                                            "共享中"
-                                                                        } else {
-                                                                            "—"
-                                                                        },
-                                                                    )
-                                                                    .size(11.0)
-                                                                    .color(if peer_sharing {
-                                                                        egui::Color32::from_rgb(
-                                                                            22, 163, 74,
-                                                                        )
+                                                        ui.add_sized(
+                                                            [COL_REMOTE_W, 20.0],
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    if peer_sharing {
+                                                                        "共享中"
                                                                     } else {
-                                                                        egui::Color32::from_rgb(
-                                                                            161, 161, 170,
-                                                                        )
-                                                                    }),
-                                                                ),
-                                                            );
-                                                        }
+                                                                        "未共享"
+                                                                    },
+                                                                )
+                                                                .size(11.0)
+                                                                .color(if peer_sharing {
+                                                                    egui::Color32::from_rgb(
+                                                                        22, 163, 74,
+                                                                    )
+                                                                } else {
+                                                                    egui::Color32::from_rgb(
+                                                                        161, 161, 170,
+                                                                    )
+                                                                }),
+                                                            ),
+                                                        );
                                                         ui.add_sized(
                                                             [COL_VIP_W, 20.0],
                                                             egui::Label::new(

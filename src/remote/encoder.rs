@@ -95,6 +95,7 @@ mod win_enc {
         event_gen: Option<IMFMediaEventGenerator>,
         codec_api: Option<ICodecAPI>,
         _dxgi_mgr: IMFDXGIDeviceManager,
+        pending_need_input: u32,
         frame_count: u64,
         cached_headers: Option<Vec<u8>>,
     }
@@ -276,6 +277,7 @@ mod win_enc {
                     event_gen,
                     codec_api,
                     _dxgi_mgr: dxgi_mgr,
+                    pending_need_input: 0,
                     frame_count: 0,
                     cached_headers: None,
                 })
@@ -374,42 +376,72 @@ mod win_enc {
                 let _ = sample.SetSampleDuration(dur_100ns);
                 self.frame_count += 1;
 
-                // Step 3: Feed async or sync MFT and wait for same-frame output (zero extra frame delay).
+                // Step 3: Deadlock-free async MFT feed + low-latency non-blocking output drain.
                 let mut packets = Vec::new();
                 if let Some(ev_gen) = self.event_gen.clone() {
-                    let mut input_fed = false;
-                    let wait_flag = windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0);
-                    for _ in 0..8 {
-                        // Block briefly for NeedInput, then block for HaveOutput so this frame
-                        // is emitted immediately (~1-3ms GPU encode time) instead of next tick.
-                        let ev = match ev_gen.GetEvent(wait_flag) {
-                            Ok(e) => e,
-                            Err(_) => break,
-                        };
-                        let ev_type = ev.GetType().unwrap_or(0);
-                        if ev_type == METransformNeedInput.0 as u32 && !input_fed {
-                            self.mft
-                                .ProcessInput(0, &sample, 0)
-                                .map_err(|e| format!("ProcessInput 失败：{e}"))?;
-                            input_fed = true;
-                        } else if ev_type == METransformHaveOutput.0 as u32 {
+                    let wait_flag =
+                        windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0);
+
+                    // 3a. First drain any already-queued events without blocking.
+                    while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                        let t = ev.GetType().unwrap_or(0);
+                        if t == METransformNeedInput.0 as u32 {
+                            self.pending_need_input += 1;
+                        } else if t == METransformHaveOutput.0 as u32 {
                             if let Some(pkt) = self.drain_one_output()? {
                                 packets.push(pkt);
                             }
-                            if input_fed {
-                                // Drain any immediately queued extra outputs without blocking.
-                                while let Ok(extra_ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                                    if extra_ev.GetType().unwrap_or(0) == METransformHaveOutput.0 as u32 {
-                                        if let Some(pkt) = self.drain_one_output()? {
-                                            packets.push(pkt);
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                break;
+                        }
+                    }
+
+                    // 3b. If encoder hasn't requested input yet, wait until NeedInput arrives
+                    //     (draining any HaveOutput along the way).
+                    while self.pending_need_input == 0 {
+                        let Ok(ev) = ev_gen.GetEvent(wait_flag) else {
+                            break;
+                        };
+                        let t = ev.GetType().unwrap_or(0);
+                        if t == METransformNeedInput.0 as u32 {
+                            self.pending_need_input += 1;
+                        } else if t == METransformHaveOutput.0 as u32 {
+                            if let Some(pkt) = self.drain_one_output()? {
+                                packets.push(pkt);
                             }
                         }
+                    }
+
+                    // 3c. Feed this frame.
+                    if self.pending_need_input > 0 {
+                        self.pending_need_input -= 1;
+                        self.mft
+                            .ProcessInput(0, &sample, 0)
+                            .map_err(|e| format!("ProcessInput 失败：{e}"))?;
+                    }
+
+                    // 3d. Non-blocking short poll (up to ~3ms) so GPU outputs emit on the same
+                    //     frame without ever deadlocking if the driver wants another priming frame.
+                    let poll_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(3);
+                    loop {
+                        let mut got_output = false;
+                        while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                            let t = ev.GetType().unwrap_or(0);
+                            if t == METransformNeedInput.0 as u32 {
+                                self.pending_need_input += 1;
+                            } else if t == METransformHaveOutput.0 as u32 {
+                                if let Some(pkt) = self.drain_one_output()? {
+                                    packets.push(pkt);
+                                    got_output = true;
+                                }
+                            }
+                        }
+                        if got_output
+                            || self.pending_need_input > 0
+                            || std::time::Instant::now() >= poll_deadline
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(300));
                     }
                 } else {
                     self.mft
