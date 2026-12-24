@@ -25,16 +25,16 @@ const MAX_FEC_BLOCKS: usize = 4;
 const MAX_SHARDS_PER_BLOCK: usize = 200;
 
 /// Chooses adaptive FEC percentage and minimum parity shards based on kernel EWMA loss_pct.
+/// On clean lossless LAN (`loss_pct < 0.1%`), disables parity overhead completely for maximum FPS & minimum latency.
 pub fn adaptive_fec_params(loss_pct: f32) -> (u32, usize) {
     if loss_pct >= 5.0 {
         (30, 3)
     } else if loss_pct >= 1.5 {
         (20, 2)
-    } else if loss_pct >= 0.3 {
-        (12, 2)
-    } else {
-        // LAN / clean P2P: lightweight protection (10%, min 1 parity shard)
+    } else if loss_pct >= 0.1 {
         (10, 1)
+    } else {
+        (0, 0)
     }
 }
 

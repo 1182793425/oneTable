@@ -146,7 +146,11 @@ mod win_view {
                     MONITORINFO, MONITOR_DEFAULTTONEAREST,
                 },
             },
-            System::LibraryLoader::GetModuleHandleW,
+            Media::{timeBeginPeriod, timeEndPeriod},
+            System::{
+                LibraryLoader::GetModuleHandleW,
+                Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
+            },
             UI::{
                 Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW},
                 Input::KeyboardAndMouse::{VK_F11, VK_RETURN},
@@ -1063,7 +1067,10 @@ mod win_view {
         on_closed: impl Fn() + Send + 'static,
     ) {
         unsafe {
+            let _ = timeBeginPeriod(1);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             let Ok(hinst) = GetModuleHandleW(None) else {
+                let _ = timeEndPeriod(1);
                 on_closed();
                 return;
             };
@@ -1392,6 +1399,7 @@ mod win_view {
                 let _ = DestroyIcon(cur);
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = timeEndPeriod(1);
             on_closed();
         }
     }

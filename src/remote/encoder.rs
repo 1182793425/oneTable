@@ -69,8 +69,8 @@ mod win_enc {
         GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
     const CODECAPI_AV_ENC_COMMON_BUFFER_SIZE: GUID =
         GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
-    const CODECAPI_AV_ENC_COMMON_QUALITY: GUID =
-        GUID::from_u128(0xfcbf57a3_7ea5_4b0c_9644_69b40c39c391);
+    const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
+        GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
     const CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT: GUID =
         GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
     const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
@@ -93,6 +93,8 @@ mod win_enc {
         vp_enum: ID3D11VideoProcessorEnumerator,
         nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
         ring_idx: usize,
+        cached_in_tex_ptr: usize,
+        cached_in_view: Option<ID3D11VideoProcessorInputView>,
         mft: IMFTransform,
         event_gen: Option<IMFMediaEventGenerator>,
         codec_api: Option<ICodecAPI>,
@@ -228,15 +230,16 @@ mod win_enc {
                 let codec_api = mft.cast::<ICodecAPI>().ok();
                 if let Some(ref api) = codec_api {
                     set_codec_bool(api, &CODECAPI_AV_LOW_LATENCY_MODE, true);
-                    // 0 = CBR (consistent high LAN clarity & bitrate), with high quality target
+                    // Priority: 1. Input -> 2. FPS/Latency -> 3. Quality.
+                    // QualityVsSpeed = 0 selects fastest ultra-low-latency hardware preset!
+                    set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 0);
                     set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0);
-                    set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_QUALITY, 90);
                     set_codec_u32(
                         api,
                         &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
                         params.bitrate_kbps * 1000,
                     );
-                    let vbv = (params.bitrate_kbps * 1000 / params.fps.max(1)).max(131_072);
+                    let vbv = (params.bitrate_kbps * 1000 / params.fps.max(1)).max(65_536);
                     set_codec_u32(api, &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, vbv);
                     set_codec_u32(api, &CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT, 0);
                 }
@@ -276,6 +279,8 @@ mod win_enc {
                     vp_enum,
                     nv12_ring,
                     ring_idx: 0,
+                    cached_in_tex_ptr: 0,
+                    cached_in_view: None,
                     mft,
                     event_gen,
                     codec_api,
@@ -310,45 +315,69 @@ mod win_enc {
                     self.request_idr();
                 }
 
-                // Step 1: GPU-only BGRA -> NV12 + scaling into next ring slot.
+                // Step 1: GPU-only BGRA -> NV12 + scaling into next ring slot (reuse cached InputView).
                 let slot = self.ring_idx % self.nv12_ring.len();
                 self.ring_idx = self.ring_idx.wrapping_add(1);
                 let (nv12_tex, out_view) = &self.nv12_ring[slot];
 
-                let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPIV {
-                            MipSlice: 0,
-                            ArraySlice: 0,
+                let tex_ptr = src_bgra.as_raw() as usize;
+                if self.cached_in_tex_ptr != tex_ptr || self.cached_in_view.is_none() {
+                    let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_VPIV {
+                                MipSlice: 0,
+                                ArraySlice: 0,
+                            },
                         },
-                    },
-                };
-                let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
-                self.video_device
-                    .CreateVideoProcessorInputView(src_bgra, &self.vp_enum, &iv_desc, Some(&mut in_view))
-                    .map_err(|e| format!("CreateVideoProcessorInputView 失败：{e}"))?;
-                let in_view = in_view.ok_or_else(|| "InputView 为空".to_string())?;
+                    };
+                    let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+                    self.video_device
+                        .CreateVideoProcessorInputView(
+                            src_bgra,
+                            &self.vp_enum,
+                            &iv_desc,
+                            Some(&mut in_view),
+                        )
+                        .map_err(|e| format!("CreateVideoProcessorInputView 失败：{e}"))?;
+                    self.cached_in_view = in_view;
+                    self.cached_in_tex_ptr = tex_ptr;
 
-                let src_rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: self.src_w as i32,
-                    bottom: self.src_h as i32,
-                };
-                let dst_rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: self.params.width as i32,
-                    bottom: self.params.height as i32,
-                };
-                self.video_ctx
-                    .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rect));
-                self.video_ctx
-                    .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst_rect));
-                self.video_ctx
-                    .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst_rect));
+                    let src_rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: self.src_w as i32,
+                        bottom: self.src_h as i32,
+                    };
+                    let dst_rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: self.params.width as i32,
+                        bottom: self.params.height as i32,
+                    };
+                    self.video_ctx.VideoProcessorSetStreamSourceRect(
+                        &self.processor,
+                        0,
+                        true,
+                        Some(&src_rect),
+                    );
+                    self.video_ctx.VideoProcessorSetStreamDestRect(
+                        &self.processor,
+                        0,
+                        true,
+                        Some(&dst_rect),
+                    );
+                    self.video_ctx.VideoProcessorSetOutputTargetRect(
+                        &self.processor,
+                        true,
+                        Some(&dst_rect),
+                    );
+                }
+                let in_view = self
+                    .cached_in_view
+                    .clone()
+                    .ok_or_else(|| "InputView 为空".to_string())?;
 
                 let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: true.into(),

@@ -341,6 +341,16 @@ fn run_host_loop(
     initial_allow_control: bool,
 ) {
     use crate::remote::{capture::DxgiCapturer, encoder::MftHardwareEncoder};
+    use windows::Win32::{
+        Media::{timeBeginPeriod, timeEndPeriod},
+        System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
+    };
+
+    // Enable 1ms Windows timer precision & elevate host capture/encode thread priority!
+    unsafe {
+        let _ = timeBeginPeriod(1);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
 
     let host_overlay: OverlayHandle = spawn_host_overlay();
     let mut capturer: Option<DxgiCapturer> = None;
@@ -623,12 +633,12 @@ fn run_host_loop(
         let elapsed = last_encode_at.elapsed();
         if elapsed < frame_interval {
             let rem = frame_interval - elapsed;
-            if rem > Duration::from_millis(2) {
-                thread::sleep(rem - Duration::from_millis(2));
+            if rem > Duration::from_millis(1) {
+                thread::sleep(rem - Duration::from_millis(1));
             }
         }
-        // Tight 4ms acquire timeout so we latch onto every 60/120Hz VSync cleanly.
-        let acquired = match cap.acquire_frame(4) {
+        // Tight 2ms acquire timeout with 1ms OS timer precision: locks cleanly onto 60/120Hz VSync!
+        let acquired = match cap.acquire_frame(2) {
             Ok(f) => f,
             Err(e) => {
                 logger::warn("remote", format!("抓屏异常：{e}"));
@@ -751,6 +761,9 @@ fn run_host_loop(
         send_ctrl_to(&rt_cmd_tx, v_pid, &RemoteControlMsg::HostStopped);
     }
     host_overlay.close();
+    unsafe {
+        let _ = timeEndPeriod(1);
+    }
 }
 
 /// Runs on the viewer/controller PC: receives `OTRV` shards directly on the viewer thread
